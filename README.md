@@ -16,7 +16,7 @@ secure random bit for every flip.
 
 ```text
 src/index.ts      Worker entrypoint: Env, fetch (interactions + gateway controls), scheduled
-src/gateway.ts    DiscordGateway Durable Object: connect, heartbeat, resume, dedupe
+src/gateway.ts    DiscordGateway Durable Object: lifecycle, dedupe, link reply memory
 src/commands.ts   slash command definitions and dispatch
 src/chat.ts       mentions and replies: reply-chain context, AI answer, analytics
 src/unfurl.ts     link fixing: proxy table, tracking cleanup, link replies
@@ -28,7 +28,7 @@ src/lib/          plumbing with no Ragbot logic:
                   interaction webhooks, interaction signature checks
   ai.ts           Chat Completions, Responses and Workers AI request and response shapes
   media.ts        capped media reads and credential-free downloads
-scripts/          command registration and AI settings initialization
+scripts/          command registration and `cf d1` wrapper (migrations, AI settings init)
 config/ai/        operator inputs for initializing AI settings in D1
 migrations/       D1 schema
 ```
@@ -42,20 +42,20 @@ export default {
   async fetch(request, env, ctx) {
     // POST /interactions, plus the bearer-protected /gateway/{start,stop,health}
   },
-  async scheduled(_controller, env) {
-    await gateway(env).ensureConnected();
+  async scheduled(controller, env) {
+    await gateway(env).cron(); // every minute
   },
 } satisfies ExportedHandler<Env>;
 ```
 
 The Worker and the gateway call each other directly: `gateway(env)` returns the singleton stub
 (`env.DISCORD_GATEWAY.getByName("discord-gateway-v2")`), and its public methods `start()`,
-`stop()`, `health()` and `ensureConnected()` are called over RPC. Gateway messages are handled
+`stop()`, `health()`, `ensureConnected()`, `cron()` and `runCommand()` are called over RPC. Gateway messages are handled
 in the Durable Object itself; there are no queues, service bindings or webhook hops.
 
 ## Setup
 
-Requires Node 22.18+, pnpm, and the 1Password CLI (`op`). `.env` holds `op://`
+Requires Node 22.18+, pnpm 10, and the 1Password CLI (`op`). `.env` holds `op://`
 references, never plaintext secrets; `op run` resolves them for commands that need them.
 
 ```sh
@@ -66,7 +66,11 @@ op run --env-file=.env -- pnpm run dev
 ```
 
 The Worker is configured in `cloudflare.config.ts` and built and deployed with the `cf` CLI,
-which bundles through Wrangler; there is no build, test, type-check or CI step. The AI binding
+which bundles through Wrangler; there is no build, test or CI step. `pnpm run typecheck`
+generates `Env` and the runtime types from `cloudflare.config.ts` into `.cloudflare/types/`
+(`cf workers types`) and runs `tsc`. Discord payload types come from the type-only
+`discord-api-types` package; the few enum values sent at runtime are mirrored as constants
+checked against it with `satisfies`. The AI binding
 always runs against Cloudflare, even in local development, so `cf` needs to be signed in
 (`cf auth login`). `cf` reads `.env` on its own, so `.env` must not set `CLOUDFLARE_API_TOKEN`:
 an unresolved `op://` reference there overrides the login. Local D1 data lives in `.cloudflare/`.
@@ -74,11 +78,16 @@ an unresolved `op://` reference there overrides the login. Local D1 data lives i
 | Command | Purpose |
 | --- | --- |
 | `op run --env-file=.env -- pnpm run dev` | Run the bot locally |
+| `pnpm run typecheck` | Generate binding types and type-check |
 | `op run --env-file=.env -- pnpm run deploy` | Deploy the bot (`--dry-run` validates packaging) |
 | `pnpm run d1:migrate:remote` | Apply D1 migrations to production |
 | `pnpm run settings:init --local` | Create the local AI settings row if none exists |
 | `pnpm run settings:init` | Same, for a new production database |
+| `pnpm run d1 query --sql "..."` | Any `cf d1` command against the `DB` database (`raw` also takes `--local`) |
 | `op run --env-file=.env -- pnpm run register:commands` | Register slash commands in the guild |
+
+`scripts/d1.mjs` reads the D1 ID from `cloudflare.config.ts` (`cf d1` accepts only IDs) and starts
+`cf` without a shell, so the scripts work the same on Windows.
 
 Pass script arguments directly after the script name (`pnpm run deploy --dry-run`); the `--` in
 `op run --env-file=.env --` belongs to 1Password.
@@ -96,9 +105,11 @@ op run --env-file=.env -- pnpm run deploy
 
 Deployments keep the Worker name, domain, D1 database, Durable Object class, singleton name,
 storage keys and Durable Object `exports` (SQLite `DiscordGateway`; `DiscordGatewayDO` is the
-deleted tombstone of the old legacy-KV class). A deploy restarts the gateway object; within a minute its
-watchdog alarm reconnects and resumes the stored session, and Discord replays missed events.
-After deploying, smoke-test `/rag`, `/ragboard`, a mention and `/bicture`.
+deleted tombstone of the old legacy-KV class). There is no post-deploy start step: a deploy
+restarts the gateway object, and the next wake (the every-minute cron, its watchdog alarm, or any
+interaction) resumes the stored session or identifies afresh; Discord replays missed events.
+A gateway an operator stopped stays stopped across deploys. After deploying, check
+`/gateway/health` and smoke-test `/rag`, `/ragboard`, a mention and `/bicture`.
 
 ## AI settings
 
@@ -113,7 +124,7 @@ request without a redeploy. A failed read stops the request instead of using sta
 the row from `settings.json` and `chat-system-prompt.md` and never overwrites an existing one. To check the live row:
 
 ```sh
-cf d1 query 5833b0bb-7806-483e-9015-32e209ce2fb0 --sql "SELECT revision FROM ai_runtime_settings"
+pnpm run d1 query --sql "SELECT revision FROM ai_runtime_settings"
 ```
 
 Change settings by updating the row's `document` (and `revision`) in D1. Chat requests use the provider's default output length.
@@ -130,6 +141,11 @@ IDs, and the settings revision.
   `waitUntil` window. `/rag` bans and writes fail closed on D1 errors.
 - Operator routes require `Authorization: Bearer $GATEWAY_CONTROL_TOKEN`:
   `POST /gateway/start`, `POST /gateway/stop`, `GET /gateway/health`. Denials have empty bodies.
+  Health returns `state` (`running`, `stopped` or `fatal`), the fatal `reason` and time,
+  `connected`, `resumable`, `reconnectPending`, `attempts`, `lastDispatchAt` and
+  `lastHeartbeatAckAt`; never tokens or session IDs.
+- `/undorag`, `/raghammer` and `/ragunban` register with `default_member_permissions` set to
+  Moderate Members, which only hides them in Discord; the role and allowlist checks still decide.
   Cloudflare Access also guards `/gateway/*` on `ragbot.jsmunro.me`; call them through
   `cloudflared access login https://ragbot.jsmunro.me` and `cloudflared access curl`.
 - AI replies keep the model's text and formatting, are capped at 1,900 characters, fall back to
@@ -146,23 +162,35 @@ IDs, and the settings revision.
 
 For now, messages from `UNFURL_USER_ID` (`src/unfurl.ts`) with links to a host in `replacements` get one reply listing each
 link with its hostname swapped to the proxy (`x.com` → `fxtwitter.com`, `instagram.com` →
-`ddinstagram.com`) and common tracking parameters (`utm_*`, `fbclid`, `igshid`, `si`, …)
-removed. A `!` before a link (`!https://…` or `! https://…`) skips it. To add a platform, add a
-row to `replacements`; any proxy that mirrors the original path works.
+`eeinstagram.com`, an InstaFix instance, since `ddinstagram.com` stopped resolving) and common
+tracking parameters (`utm_*`, `fbclid`, `igshid`, `si`, …) removed. A `!` before a link
+(`!https://…` or `! https://…`), wrapping it in `<…>`, or putting it inside a `||spoiler||` skips
+it. To add a platform, add a row to `replacements`; any proxy that mirrors the original path works.
 
 - Link replies keep their embeds, ping no one and are sent with `SUPPRESS_NOTIFICATIONS`, which
   is also how Ragbot recognizes them: replying to one does not start an AI answer, and they are
   left out of AI reply-chain context.
 - With **Manage Messages**, Ragbot hides the original message's broken embeds; without it both
   previews show. The bot also needs **Embed Links** in the channel.
-- Each reply is remembered under `linkReply:<message id>` in the gateway object for a day.
+- Each reply is remembered in the gateway object's `link_replies` SQLite table for a day.
   Deleting the source message, or editing every fixable link out of it, deletes the reply.
 
 ## Gateway reliability
 
+- The gateway runs unless an operator stopped it or Discord refused it. Empty storage means
+  run. `POST /gateway/stop` stores `gatewayStopped`, which persists across restarts, deploys and
+  cron until `POST /gateway/start`. A fatal refusal stores `gatewayFatal` (time and a reason such
+  as `close_4004` or `gateway_bot_401`) and stops retries; `/gateway/start` clears it at once and
+  the cron clears it once it is 15 minutes old, so a bad setting cannot spend the IDENTIFY budget.
+- A cron every minute and a one-minute watchdog alarm (armed only while the gateway should run)
+  connect a restarted object; authenticated interactions nudge it too. None of them bypass a
+  pending reconnect; only `/gateway/start` does.
 - The session (ID, resume URL, sequence, bot user ID) is stored under `gatewaySession`. After a
-  restart the object resumes it; `processed:` markers drop replayed duplicates, so the sequence
-  is saved on heartbeat ACKs rather than on every event. Markers older than a day are swept.
+  restart the object resumes it. The sequence is saved on heartbeat ACKs rather than on every
+  event, so replays are expected: a `processed_messages` SQLite row, written before a message is
+  handled, makes handling at most once. Only messages that may need Ragbot (a mention, a reply,
+  or a fixable link, from a non-bot in an allowed guild) get a row. The alarm and the cron delete
+  rows older than a day.
 - Reconnects back off exponentially from 1 second to 5 minutes with jitter, resetting after
   READY or RESUMED. Invalid sessions wait 1–5 seconds; close codes 4003, 4007 and 4009 start a
   new session.
@@ -170,9 +198,8 @@ row to `replacements`; any proxy that mirrors the original path works.
   the reset when it is spent, because exceeding it resets the bot token.
 - The socket opens with a `fetch()` upgrade, so refused handshakes report their status: 408,
   429 and 5xx back off (respecting `Retry-After`), a refused resume host starts a new session,
-  and anything else stops retries like a fatal close.
-- Close codes 4004 and 4010–4014 stop retries until the 15-minute cron or `/gateway/start`.
-  An operator stop persists across restarts and cron.
-- A one-minute watchdog alarm reconnects after restarts but leaves a pending backoff alone.
+  and anything else is fatal.
+- Close codes 4004 and 4010–4014, and 401 or 403 from `GET /gateway/bot`, are fatal.
+- Expired `/rag` bans are deleted hourly by the cron.
 - Only `wss://` hosts under `discord.gg` are accepted, because IDENTIFY carries the bot token.
   Credentials are never stored in Durable Object storage.
