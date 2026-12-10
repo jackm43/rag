@@ -105,8 +105,10 @@ op run --env-file=.env -- pnpm run deploy
 
 Deployments keep the Worker name, domain, D1 database, Durable Object class, singleton name,
 storage keys and Durable Object `exports` (SQLite `DiscordGateway`; `DiscordGatewayDO` is the
-deleted tombstone of the old legacy-KV class). There is no post-deploy start step: a deploy
-restarts the gateway object, and the next wake (the every-minute cron, its watchdog alarm, or any
+deleted tombstone of the old legacy-KV class). There is no post-deploy start step: the `deploy`
+script passes `--durable-objects-code-update-mode immediate`, so a deploy resets the gateway
+object at once (by default Cloudflare lets an active object keep its old code for up to five
+minutes, and the open gateway socket keeps it active), and the next wake (the every-minute cron, its watchdog alarm, or any
 interaction) resumes the stored session or identifies afresh; Discord replays missed events.
 A gateway an operator stopped stays stopped across deploys. After deploying, check
 `/gateway/health` and smoke-test `/rag`, `/ragboard`, a mention and `/bicture`.

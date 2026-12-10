@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "cf dev",
-    "deploy": "cf deploy",
+    "deploy": "cf deploy --durable-objects-code-update-mode immediate",
     "typecheck": "cf workers types --quiet && tsc --noEmit",
     "register:commands": "node scripts/register-commands.mjs",
     "settings:init": "node scripts/d1.mjs settings:init",
