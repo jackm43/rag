@@ -46,6 +46,8 @@ export default defineConfig({
 			AI: bindings.ai({}),
 		},
 		exports: {
+			// Runs relayed gateway events and slow commands; called only over loopback RPC (`ctx.exports`).
+			Handlers: exports.worker(),
 			DiscordGateway: exports.durableObject({ storage: "sqlite" }),
 			// The legacy-KV namespace of the previous class; it held only gateway state.
 			DiscordGatewayDO: exports.durableObject({ state: "deleted" }),

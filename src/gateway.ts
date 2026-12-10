@@ -1,15 +1,13 @@
-// One Durable Object holds Ragbot's Discord gateway session and answers its messages in-process.
+// One Durable Object holds Ragbot's Discord gateway session. It filters and claims events and
+// relays them to the Worker's `Handlers` entrypoint, which runs all Ragbot logic.
 import { DurableObject } from "cloudflare:workers";
-import type {
-  GatewayMessageCreateDispatchData,
-  GatewayMessageDeleteDispatchData,
-  GatewayMessageUpdateDispatchData,
-} from "discord-api-types/v10";
-import { handleMessage, mayAddress } from "./chat.ts";
-import { dispatch } from "./commands.ts";
+import type { GatewayMessageCreateDispatchData, GatewayMessageUpdateDispatchData } from "discord-api-types/v10";
+import { errorType } from "./ai.ts";
+import { mayAddress } from "./chat.ts";
 import { guildAllowed } from "./discord.ts";
+import type { Handlers } from "./handlers.ts";
 import { GatewayConnection, Intents, type Session } from "./lib/discord/gateway.ts";
-import { dropLinkReply, fixLinks, unfurl, wantsUnfurl } from "./unfurl.ts";
+import { fixLinks, wantsUnfurl } from "./unfurl.ts";
 
 const WATCHDOG_MS = 60_000;
 const MARKER_TTL_MS = 86_400_000;
@@ -45,8 +43,8 @@ export class DiscordGateway extends DurableObject<Env> {
       },
       dispatch: (type, data) => {
         if (type === "MESSAGE_CREATE") this.onMessageCreate(data);
-        else if (type === "MESSAGE_UPDATE") this.background(this.onMessageUpdate(data));
-        else if (type === "MESSAGE_DELETE") this.background(this.onMessageDelete(data));
+        else if (type === "MESSAGE_UPDATE") this.onMessageUpdate(data);
+        else if (type === "MESSAGE_DELETE") this.dropLinkReply(data.id);
       },
       fatal: async (reason) => {
         await ctx.storage.put<Fatal>("gatewayFatal", { at: Date.now(), reason });
@@ -127,11 +125,11 @@ export class DiscordGateway extends DurableObject<Env> {
   }
 
   /**
-   * Run a deferred slash command here: pending work keeps a Durable Object alive for up to
-   * 15 minutes, while the interaction request's waitUntil ends 30 s after its response.
+   * Relay a deferred slash command. The interaction request's waitUntil ends 30 s after its
+   * response, but a call this object keeps pending lasts until the command finishes.
    */
-  async runCommand(interaction: Parameters<typeof dispatch>[1]) {
-    this.ctx.waitUntil(dispatch(this.env, interaction));
+  async runCommand(interaction: Parameters<Handlers["command"]>[0]) {
+    this.relay("command", (handlers) => handlers.command(interaction));
   }
 
   private async stopped() {
@@ -166,22 +164,21 @@ export class DiscordGateway extends DurableObject<Env> {
   private onMessageCreate(message: GatewayMessageCreateDispatchData) {
     // Most guild messages need nothing, so filter before writing a marker.
     if (message.author.bot || !guildAllowed(this.env, message.guild_id)) return;
-    if (!mayAddress(message) && !wantsUnfurl(message)) return;
-    // At most once: the marker is written before handling, so a replay after a resume or a
-    // duplicate delivery is dropped, and a crash mid-reply loses that reply rather than sending
+    const chat = mayAddress(message);
+    const links = wantsUnfurl(message);
+    if (!chat && !links) return;
+    // At most once: the marker is written before relaying, so a replay after a resume or a
+    // duplicate delivery is dropped, and a failed relay loses that reply rather than sending
     // it twice. SQL runs synchronously, so concurrent deliveries cannot both claim the message.
     const claimed = this.sql
       .exec("INSERT INTO processed_messages (id, at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING RETURNING id", message.id, Date.now())
       .toArray().length;
     if (!claimed) return;
-    this.background(Promise.all([handleMessage(this.env, message, this.connection.botUserId), this.unfurl(message)]));
-  }
-
-  // Link replies are remembered for a day so an edit or delete of the source can remove them.
-  private async unfurl(message: GatewayMessageCreateDispatchData) {
-    try {
-      const replyId = await unfurl(this.env, message);
-      if (replyId) {
+    if (chat) this.relay("chat", (handlers) => handlers.chat(message, this.connection.botUserId));
+    // Link replies are remembered for a day so an edit or delete of the source can remove them.
+    if (links) {
+      this.relay("unfurl", (handlers) => handlers.unfurl(message), (replyId) => {
+        if (!replyId) return;
         this.sql.exec(
           "INSERT OR REPLACE INTO link_replies (message_id, channel_id, reply_id, at) VALUES (?, ?, ?, ?)",
           message.id,
@@ -189,30 +186,45 @@ export class DiscordGateway extends DurableObject<Env> {
           replyId,
           Date.now(),
         );
-      }
-    } catch {
-      console.error("unfurl_failed");
+      });
     }
   }
 
   // Editing every fixable link out of a message removes its link reply.
-  private async onMessageUpdate(message: GatewayMessageUpdateDispatchData) {
+  private onMessageUpdate(message: GatewayMessageUpdateDispatchData) {
     if (typeof message.content !== "string" || fixLinks(message.content).length) return;
-    await this.dropLinkReply(message.id);
+    this.dropLinkReply(message.id);
   }
 
-  private onMessageDelete(message: GatewayMessageDeleteDispatchData) {
-    return this.dropLinkReply(message.id);
-  }
-
-  private async dropLinkReply(messageId: string) {
+  private dropLinkReply(messageId: string) {
     const [reply] = this.sql
       .exec<{ channel_id: string; reply_id: string }>(
         "DELETE FROM link_replies WHERE message_id = ? RETURNING channel_id, reply_id",
         messageId,
       )
       .toArray();
-    if (reply) await dropLinkReply(this.env, reply.channel_id, reply.reply_id);
+    if (reply) this.relay("drop_link_reply", (handlers) => handlers.dropLinkReply(reply.channel_id, reply.reply_id));
+  }
+
+  /**
+   * Call the Worker's `Handlers` entrypoint over loopback RPC, a separate invocation with its own
+   * CPU limit, in the background, so the socket, heartbeats and other events never wait on a
+   * handler. The pending call keeps that invocation alive, however long it runs. Handlers log
+   * their own errors, so a failure here means the call itself failed (an exceeded limit, a
+   * reset). It is never retried: the handler may already have posted.
+   */
+  private relay<T>(event: string, call: (handlers: Service<Handlers>) => Promise<T>, then?: (result: T) => void) {
+    const run = async () => {
+      let result: T;
+      try {
+        result = await call((this.ctx.exports as unknown as { Handlers: Service<Handlers> }).Handlers);
+      } catch (caught) {
+        console.error(`gateway_relay_failed event=${event} error_type=${errorType(caught)}`);
+        return;
+      }
+      then?.(result);
+    };
+    this.background(run());
   }
 
   private background(task: Promise<unknown>) {

@@ -4,12 +4,14 @@ import type { APIChatInputApplicationCommandInteraction } from "discord-api-type
 import { dispatch, isSlow } from "./commands.ts";
 import { reply, replyPayload } from "./discord.ts";
 import { DiscordGateway, gateway } from "./gateway.ts";
+import { Handlers } from "./handlers.ts";
 import { InteractionResponseTypes, InteractionTypes, readInteraction } from "./lib/discord/interactions.ts";
 
 // Discord drops an interaction without a response within 3 s; leave room for the trip back.
 const INLINE_MS = 2000;
 
-export { DiscordGateway };
+// Handlers is reached only over loopback RPC from the gateway object (`ctx.exports`).
+export { DiscordGateway, Handlers };
 
 type Stub = ReturnType<typeof gateway>;
 const controls: Record<string, (stub: Stub) => Promise<unknown>> = {
@@ -65,8 +67,9 @@ async function interactions(request: Request, env: Env, ctx: ExecutionContext) {
       // Ragbot registers only chat input commands.
       const command = interaction as APIChatInputApplicationCommandInteraction;
       if (!isSlow(command)) return answer(env, command, ctx);
-      // Defer now and run the command in the Durable Object, which can outlive this request's
-      // 30 s waitUntil window; if the handoff fails, run it here instead.
+      // Defer now and hand the command to the gateway object, which runs it through Handlers and
+      // keeps the call open past this request's 30 s waitUntil window; if the handoff fails, run
+      // it here instead.
       ctx.waitUntil(
         gateway(env)
           .runCommand(command)
