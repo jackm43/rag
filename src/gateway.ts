@@ -4,6 +4,7 @@ import { handleMessage } from "./chat.ts";
 import { dispatch } from "./commands.ts";
 import { GatewayConnection, Intents, type Session } from "./lib/discord/gateway.ts";
 import type { Env } from "./index.ts";
+import { dropLinkReply, fixLinks, unfurl } from "./unfurl.ts";
 
 const WATCHDOG_MS = 60_000;
 const SWEEP_INTERVAL_MS = 3_600_000;
@@ -11,6 +12,8 @@ const MARKER_TTL_MS = 86_400_000;
 
 /** The singleton stub. The name and storage keys are shared with the deployed object. */
 export const gateway = (env: Env) => env.DISCORD_GATEWAY.getByName("discord-gateway-v2");
+
+type LinkReply = { channelId: string; replyId: string; at: number };
 
 export class DiscordGateway extends DurableObject<Env> {
   private sweptAt = 0;
@@ -27,6 +30,8 @@ export class DiscordGateway extends DurableObject<Env> {
         session ? ctx.storage.put("gatewaySession", session) : ctx.storage.delete("gatewaySession").then(() => {}),
       dispatch: (type, data) => {
         if (type === "MESSAGE_CREATE") this.onMessageCreate(data);
+        else if (type === "MESSAGE_UPDATE") this.background(this.onMessageUpdate(data));
+        else if (type === "MESSAGE_DELETE") this.background(this.dropLinkReply(data.id));
       },
       // Stop rapid retries after a fatal Discord response; cron or an explicit start retries.
       fatal: async () => {
@@ -122,7 +127,11 @@ export class DiscordGateway extends DurableObject<Env> {
     if (now - this.sweptAt < SWEEP_INTERVAL_MS) return;
     this.sweptAt = now;
     const markers = await this.ctx.storage.list<number>({ prefix: "processed:" });
-    const stale = [...markers].filter(([, at]) => at <= now - MARKER_TTL_MS).map(([key]) => key);
+    const replies = await this.ctx.storage.list<LinkReply>({ prefix: "linkReply:" });
+    const stale = [
+      ...[...markers].filter(([, at]) => at <= now - MARKER_TTL_MS).map(([key]) => key),
+      ...[...replies].filter(([, reply]) => reply.at <= now - MARKER_TTL_MS).map(([key]) => key),
+    ];
     // storage.delete accepts at most 128 keys per call.
     for (let i = 0; i < stale.length; i += 128) await this.ctx.storage.delete(stale.slice(i, i + 128));
   }
@@ -139,7 +148,33 @@ export class DiscordGateway extends DurableObject<Env> {
     const key = `processed:${message.id}`;
     if ((await this.ctx.storage.get(key)) !== undefined) return;
     await this.ctx.storage.put(key, Date.now());
-    await handleMessage(this.env, message, this.connection.botUserId);
+    await Promise.all([handleMessage(this.env, message, this.connection.botUserId), this.unfurl(message)]);
+  }
+
+  // Link replies are remembered for a day so an edit or delete of the source can remove them.
+  private async unfurl(message: any) {
+    try {
+      const replyId = await unfurl(this.env, message);
+      if (replyId) {
+        await this.ctx.storage.put<LinkReply>(`linkReply:${message.id}`, { channelId: message.channel_id, replyId, at: Date.now() });
+      }
+    } catch {
+      console.error("unfurl_failed");
+    }
+  }
+
+  // Editing every fixable link out of a message removes its link reply.
+  private async onMessageUpdate(message: any) {
+    if (typeof message.content !== "string" || fixLinks(message.content).length) return;
+    await this.dropLinkReply(message.id);
+  }
+
+  private async dropLinkReply(messageId: string) {
+    const key = `linkReply:${messageId}`;
+    const reply = await this.ctx.storage.get<LinkReply>(key);
+    if (!reply) return;
+    await this.ctx.storage.delete(key);
+    await dropLinkReply(this.env, reply.channelId, reply.replyId);
   }
 
   private background(task: Promise<unknown>) {
