@@ -1,7 +1,21 @@
 // Discord message bodies, interaction webhook writes and mention text.
+import type { APIUser, MessageFlags as APIMessageFlags } from "discord-api-types/v10";
 import { API, discordFetch } from "./rest.ts";
 
 export type Attachment = { name: string; type: string; data: Uint8Array };
+
+// discord-api-types is type-only here, so the flags Ragbot sends are mirrored and checked against it.
+export const MessageFlags = {
+  SUPPRESS_EMBEDS: 1 << 2,
+  SUPPRESS_NOTIFICATIONS: 1 << 12,
+} as const satisfies Record<string, APIMessageFlags>;
+
+// Discord limits count UTF-16 code units; never split a surrogate pair.
+export function truncate(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  const code = text.charCodeAt(limit - 1);
+  return text.slice(0, code >= 0xd800 && code < 0xdc00 ? limit - 1 : limit);
+}
 
 /** User, nickname and role mentions: `<@id>`, `<@!id>` and `<@&id>`. */
 export const MENTION = /<@([!&]?)([^>\s]+)>/g;
@@ -33,5 +47,5 @@ export function interactionMessage(
 }
 
 /** The name Discord shows: server nickname, then global name, then username. */
-export const displayName = (user: any, nick?: string | null): string =>
+export const displayName = (user: APIUser, nick?: string | null): string =>
   [nick, user.global_name, user.username].find((name) => name?.trim())?.trim() ?? "user";

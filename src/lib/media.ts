@@ -1,7 +1,7 @@
 // Bounded media reads: bytes, streams, base64, data URIs and HTTPS downloads, capped at 25 MiB.
-export const MEDIA_MAX_BYTES = 25 * 1024 * 1024;
+const MEDIA_MAX_BYTES = 25 * 1024 * 1024;
 
-export class MediaTooLargeError extends Error {
+class MediaTooLargeError extends Error {
   name = "MediaTooLargeError";
 }
 

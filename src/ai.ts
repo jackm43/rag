@@ -1,15 +1,13 @@
 // Ragbot's model calls through the AI binding: chat with the picture tool, and /bicture images.
-import type { Env } from "./index.ts";
 import { chatRequest, chatResponse, imageOutput, rejectsSampling, type Tool } from "./lib/ai.ts";
-import type { Attachment } from "./lib/discord/messages.ts";
-import { truncate } from "./lib/discord/rest.ts";
+import { truncate, type Attachment } from "./lib/discord/messages.ts";
 import { readMedia } from "./lib/media.ts";
 import type { Settings } from "./settings.ts";
 
 export type Attribution = { kind: string; userId: string; username: string; channelId: string; messageId: string };
 
 /** Run a model, tagging AI Gateway logs (at most five metadata entries) with who asked. */
-export function runModel(
+function runModel(
   env: Env,
   model: string,
   inputs: Record<string, unknown>,
@@ -83,7 +81,7 @@ export async function recordPicture(
     await env.DB.prepare(
       "INSERT INTO rag_ai_interactions (kind, channel_id, message_id, requester_user_id, requester_username, prompt, model, total_duration_ms, status, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-      .bind("bicture", source.channelId, source.messageId, source.userId, source.username, prompt, model, Date.now() - startedAt, error ? "error" : "ok", error)
+      .bind(source.kind, source.channelId, source.messageId, source.userId, source.username, prompt, model, Date.now() - startedAt, error ? "error" : "ok", error)
       .run();
   } catch {
     console.warn("interaction_record_failed");

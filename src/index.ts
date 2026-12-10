@@ -1,27 +1,18 @@
 // Worker entrypoint: Discord interactions, operator gateway controls, and the cron watchdog.
+// `Env` is generated from cloudflare.config.ts (`cf workers types`, run by `pnpm run typecheck`).
+import type { APIChatInputApplicationCommandInteraction } from "discord-api-types/v10";
 import { dispatch, isSlow } from "./commands.ts";
-import { reply } from "./discord.ts";
+import { reply, replyPayload } from "./discord.ts";
 import { DiscordGateway, gateway } from "./gateway.ts";
 import { InteractionResponseTypes, InteractionTypes, readInteraction } from "./lib/discord/interactions.ts";
-import { truncate } from "./lib/discord/rest.ts";
 
 // Discord drops an interaction without a response within 3 s; leave room for the trip back.
 const INLINE_MS = 2000;
 
 export { DiscordGateway };
 
-export interface Env {
-  DB: D1Database;
-  AI: Ai;
-  DISCORD_GATEWAY: DurableObjectNamespace<DiscordGateway>;
-  DISCORD_APPLICATION_ID: string;
-  ALLOWED_GUILD_IDS: string;
-  DISCORD_PUBLIC_KEY: string;
-  DISCORD_BOT_TOKEN: string;
-  GATEWAY_CONTROL_TOKEN: string;
-}
-
-const controls: Record<string, (stub: DurableObjectStub<DiscordGateway>) => Promise<unknown>> = {
+type Stub = ReturnType<typeof gateway>;
+const controls: Record<string, (stub: Stub) => Promise<unknown>> = {
   "POST /gateway/start": (stub) => stub.start(),
   "POST /gateway/stop": (stub) => stub.stop(),
   "GET /gateway/health": (stub) => stub.health(),
@@ -41,11 +32,20 @@ export default {
     return Response.json(await control(gateway(env)));
   },
 
-  async scheduled(_controller, env) {
+  // Every minute: a fresh or reset gateway object starts within a minute of a deploy.
+  async scheduled(controller, env) {
     try {
-      await gateway(env).ensureConnected();
+      await gateway(env).cron();
     } catch {
-      console.error("gateway_ensure_connected_failed");
+      console.error("gateway_cron_failed");
+    }
+    // Hourly: expired /rag bans are never read again.
+    if (new Date(controller.scheduledTime).getUTCMinutes() === 0) {
+      try {
+        await env.DB.prepare("DELETE FROM rag_command_bans WHERE expires_at <= ?").bind(new Date().toISOString()).run();
+      } catch {
+        console.warn("ban_cleanup_failed");
+      }
     }
   },
 } satisfies ExportedHandler<Env>;
@@ -55,22 +55,28 @@ async function interactions(request: Request, env: Env, ctx: ExecutionContext) {
   if (interaction === 401) console.warn("interaction_signature_denied");
   if (interaction === 400) console.warn("interaction_body_unparseable");
   if (typeof interaction === "number") return new Response(null, { status: interaction });
+  // A free nudge: an authenticated interaction means Discord can reach us, so make sure the
+  // gateway is up too. A no-op when it is connected, stopped or reconnecting.
+  ctx.waitUntil(gateway(env).ensureConnected().catch(() => console.warn("gateway_nudge_failed")));
   switch (interaction.type) {
     case InteractionTypes.PING:
       return Response.json({ type: InteractionResponseTypes.PONG });
-    case InteractionTypes.APPLICATION_COMMAND:
-      if (!isSlow(interaction)) return answer(env, interaction, ctx);
+    case InteractionTypes.APPLICATION_COMMAND: {
+      // Ragbot registers only chat input commands.
+      const command = interaction as APIChatInputApplicationCommandInteraction;
+      if (!isSlow(command)) return answer(env, command, ctx);
       // Defer now and run the command in the Durable Object, which can outlive this request's
       // 30 s waitUntil window; if the handoff fails, run it here instead.
       ctx.waitUntil(
         gateway(env)
-          .runCommand(interaction)
+          .runCommand(command)
           .catch(() => {
             console.error("command_handoff_failed");
-            return dispatch(env, interaction);
+            return dispatch(env, command);
           }),
       );
       return Response.json({ type: InteractionResponseTypes.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE });
+    }
     default:
       return new Response(null, { status: 400 });
   }
@@ -81,7 +87,7 @@ async function interactions(request: Request, env: Env, ctx: ExecutionContext) {
  * "thinking" state and a webhook edit. A command still running near Discord's 3 s deadline
  * defers instead, and its reply then edits the deferred response.
  */
-function answer(env: Env, interaction: any, ctx: ExecutionContext) {
+function answer(env: Env, interaction: APIChatInputApplicationCommandInteraction, ctx: ExecutionContext) {
   return new Promise<Response>((resolve) => {
     let open = true;
     const respond = (body: object) => {
@@ -93,7 +99,7 @@ function answer(env: Env, interaction: any, ctx: ExecutionContext) {
     const timer = setTimeout(() => respond(deferred), INLINE_MS);
     const run = dispatch(env, interaction, async (content, options = {}) => {
       if (!open || options.files?.length) return reply(interaction, content, options);
-      const data = { content: truncate(content, 2000), allowed_mentions: { parse: [], users: options.users } };
+      const data = replyPayload(content, options.users);
       respond({ type: InteractionResponseTypes.CHANNEL_MESSAGE_WITH_SOURCE, data });
       return true;
     });

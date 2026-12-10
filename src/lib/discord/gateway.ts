@@ -1,8 +1,9 @@
 // Discord gateway protocol over a Workers WebSocket: handshake, heartbeat, identify or resume,
-// backoff and close codes. The host owns persistence and dispatch through `GatewayHooks`.
-import { getGatewayBot, seconds } from "./rest.ts";
+// backoff and close codes. The host owns persistence and dispatch through `GatewayOptions`.
+import type { APIGatewayBotInfo, GatewayIntentBits, GatewayOpcodes } from "discord-api-types/v10";
+import { botRequest, seconds } from "./rest.ts";
 
-// Opcode and intent names follow Oceanic's Constants (MIT, OceanicJS/Oceanic).
+// discord-api-types is type-only here, so the values Ragbot uses are mirrored and checked against it.
 export const GatewayOPCodes = {
   DISPATCH: 0,
   HEARTBEAT: 1,
@@ -12,31 +13,35 @@ export const GatewayOPCodes = {
   INVALID_SESSION: 9,
   HELLO: 10,
   HEARTBEAT_ACK: 11,
-} as const;
+} as const satisfies Record<string, GatewayOpcodes>;
 
 export const Intents = {
   GUILD_MESSAGES: 1 << 9,
   DIRECT_MESSAGES: 1 << 12,
   MESSAGE_CONTENT: 1 << 15,
-} as const;
+} as const satisfies Record<string, GatewayIntentBits>;
 
 const DEFAULT_URL = "wss://gateway.discord.gg";
-// Authentication, sharding, version and intent errors: stop rapid retries until the host restarts.
+// Authentication, sharding, version and intent errors: stop rapid retries until the host retries.
 const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
 // The session is gone: reconnect with a fresh IDENTIFY instead of RESUME.
 const NON_RESUMABLE_CLOSE_CODES = new Set([4003, 4007, 4009]);
 
 export type Session = { sessionId: string; resumeUrl: string; sequence: number | null; botUserId: string | null };
 
-export type GatewayHooks = {
+export type GatewayOptions = {
   token: string;
   intents: number;
   /** Persist the resumable session, or clear it when given null. */
   saveSession(session: Session | null): Promise<void>;
   /** Every dispatch except READY and RESUMED, which the connection handles itself. */
   dispatch(type: string, data: any): void;
-  /** A fatal close or refused handshake disabled the connection. */
-  fatal(): Promise<void>;
+  /**
+   * Discord refused the credentials or configuration (a fatal close code, a refused handshake,
+   * or 401/403 from `GET /gateway/bot`). The connection has already halted; `reason` is a short
+   * code such as `close_4004`, never a Discord message.
+   */
+  fatal(reason: string): Promise<void>;
   /** Failures of background work started by the connection. */
   background(task: Promise<unknown>): void;
 };
@@ -52,9 +57,11 @@ function gatewayUrl(url: string | null) {
   return DEFAULT_URL;
 }
 
+const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+
 export class GatewayConnection {
-  enabled = false;
   botUserId: string | null = null;
+  private running = false;
   private socket: WebSocket | null = null;
   private heartbeatTimer: number | null = null;
   private reconnectTimer: number | null = null;
@@ -66,10 +73,12 @@ export class GatewayConnection {
   private heartbeatAcknowledged = true;
   private attempts = 0;
   private identifyAfter = 0;
-  private readonly hooks: GatewayHooks;
+  private lastDispatchAt: number | null = null;
+  private lastHeartbeatAckAt: number | null = null;
+  private readonly options: GatewayOptions;
 
-  constructor(hooks: GatewayHooks) {
-    this.hooks = hooks;
+  constructor(options: GatewayOptions) {
+    this.options = options;
   }
 
   get connected() {
@@ -82,6 +91,18 @@ export class GatewayConnection {
 
   get reconnectPending() {
     return this.reconnectTimer !== null;
+  }
+
+  /** Connection state for health checks; contains no credentials or session IDs. */
+  status() {
+    return {
+      connected: this.connected,
+      resumable: this.resumable,
+      reconnectPending: this.reconnectPending,
+      attempts: this.attempts,
+      lastDispatchAt: iso(this.lastDispatchAt),
+      lastHeartbeatAckAt: iso(this.lastHeartbeatAckAt),
+    };
   }
 
   restore(session: Session) {
@@ -97,6 +118,17 @@ export class GatewayConnection {
     this.identifyAfter = 0;
   }
 
+  /** Allow connecting; `connect()` opens the socket. */
+  run() {
+    this.running = true;
+  }
+
+  /** Close, stop retrying and forget the session; the next run sends a fresh IDENTIFY. */
+  halt() {
+    this.disable();
+    this.closeSocket(1000, "stop");
+  }
+
   // Connection attempts run one at a time; each re-checks state, so queued calls are no-ops.
   connect() {
     const attempt = this.connecting.then(() => this.openSocket());
@@ -104,14 +136,8 @@ export class GatewayConnection {
     return attempt;
   }
 
-  /** Close and stop retrying; the next connect sends a fresh IDENTIFY. */
-  stop() {
-    this.disable();
-    this.closeSocket(1000, "stop");
-  }
-
   private async openSocket() {
-    if (!this.enabled || (this.socket && this.socket.readyState <= WebSocket.OPEN)) return;
+    if (!this.running || (this.socket && this.socket.readyState <= WebSocket.OPEN)) return;
     this.clearReconnect();
     this.closeSocket(4000, "reconnect");
     const resuming = this.resumable;
@@ -136,8 +162,7 @@ export class GatewayConnection {
         this.resetSession();
         this.scheduleReconnect();
       } else {
-        this.disable();
-        await this.hooks.fatal();
+        await this.fail(`handshake_${response.status}`);
       }
       return;
     }
@@ -147,8 +172,8 @@ export class GatewayConnection {
       if (socket === this.socket) this.scheduleReconnect();
     });
     socket.accept();
-    if (!this.enabled) {
-      // Stopped while the upgrade was in flight.
+    if (!this.running) {
+      // Halted while the upgrade was in flight.
       socket.close(1000, "stop");
       return;
     }
@@ -162,14 +187,27 @@ export class GatewayConnection {
       this.scheduleReconnect(wait);
       return null;
     }
-    let info;
+    let response: Response;
     try {
-      info = await getGatewayBot(this.hooks.token);
+      response = await botRequest(this.options.token, "/gateway/bot");
     } catch {
       console.warn("gateway_session_limit_unavailable");
       this.scheduleReconnect();
       return null;
     }
+    if (response.status === 401 || response.status === 403) {
+      // The token is invalid or lacks access; retrying cannot help until it changes.
+      await response.body?.cancel();
+      await this.fail(`gateway_bot_${response.status}`);
+      return null;
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      console.warn(`gateway_session_limit_unavailable status=${response.status}`);
+      this.scheduleReconnect();
+      return null;
+    }
+    const info: APIGatewayBotInfo = await response.json();
     const limit = info.session_start_limit;
     if (limit.remaining < 1) {
       // Exceeding the limit makes Discord reset the bot token.
@@ -199,7 +237,8 @@ export class GatewayConnection {
         break;
       case GatewayOPCodes.HEARTBEAT_ACK: // Replays from a stale saved sequence are the host's to dedupe.
         this.heartbeatAcknowledged = true;
-        if (this.sessionId && this.sequence !== this.savedSequence) this.hooks.background(this.saveSession());
+        this.lastHeartbeatAckAt = Date.now();
+        if (this.sessionId && this.sequence !== this.savedSequence) this.options.background(this.saveSession());
         break;
       case GatewayOPCodes.HEARTBEAT:
         this.sendHeartbeat();
@@ -212,6 +251,7 @@ export class GatewayConnection {
         this.reconnect();
         break;
       case GatewayOPCodes.DISPATCH:
+        this.lastDispatchAt = Date.now();
         this.onDispatch(payload.t, payload.d);
     }
   }
@@ -223,7 +263,7 @@ export class GatewayConnection {
         this.resumeUrl = data.resume_gateway_url;
         this.botUserId = data.user.id;
         this.attempts = 0;
-        this.hooks.background(this.saveSession());
+        this.options.background(this.saveSession());
         console.log("gateway_ready");
         break;
       case "RESUMED":
@@ -231,7 +271,7 @@ export class GatewayConnection {
         console.log("gateway_resumed");
         break;
       default:
-        this.hooks.dispatch(type, data);
+        this.options.dispatch(type, data);
     }
   }
 
@@ -240,9 +280,7 @@ export class GatewayConnection {
     this.clearHeartbeat();
     this.socket = null;
     if (FATAL_CLOSE_CODES.has(code)) {
-      console.error(`gateway_fatal_close code=${code}`);
-      this.disable();
-      this.hooks.background(this.hooks.fatal());
+      this.options.background(this.fail(`close_${code}`));
       return;
     }
     console.warn(`gateway_closed code=${code}`);
@@ -250,19 +288,25 @@ export class GatewayConnection {
     this.scheduleReconnect();
   }
 
+  private async fail(reason: string) {
+    console.error(`gateway_fatal reason=${reason}`);
+    this.disable();
+    await this.options.fatal(reason);
+  }
+
   private disable() {
-    this.enabled = false;
+    this.running = false;
     this.clearReconnect();
     this.resetSession();
   }
 
   private identifyOrResume() {
-    const token = this.hooks.token;
+    const token = this.options.token;
     if (this.resumable) {
       this.send({ op: GatewayOPCodes.RESUME, d: { token, session_id: this.sessionId, seq: this.sequence } });
     } else {
       const properties = { os: "linux", browser: "ragbot-worker", device: "ragbot-worker" };
-      this.send({ op: GatewayOPCodes.IDENTIFY, d: { token, intents: this.hooks.intents, properties } });
+      this.send({ op: GatewayOPCodes.IDENTIFY, d: { token, intents: this.options.intents, properties } });
     }
   }
 
@@ -310,9 +354,9 @@ export class GatewayConnection {
   }
 
   private saveSession() {
-    if (!this.sessionId || !this.resumeUrl) return this.hooks.saveSession(null);
+    if (!this.sessionId || !this.resumeUrl) return this.options.saveSession(null);
     this.savedSequence = this.sequence;
-    return this.hooks.saveSession({
+    return this.options.saveSession({
       sessionId: this.sessionId,
       resumeUrl: this.resumeUrl,
       sequence: this.sequence,
@@ -322,7 +366,7 @@ export class GatewayConnection {
 
   private resetSession() {
     this.sequence = this.sessionId = this.resumeUrl = null;
-    this.hooks.background(this.saveSession());
+    this.options.background(this.saveSession());
   }
 
   // Exponential reconnect delay from 1 s to 5 min, with jitter; READY or RESUMED resets it.
@@ -337,13 +381,13 @@ export class GatewayConnection {
   }
 
   private scheduleReconnect(delay?: number) {
-    if (!this.enabled || this.reconnectTimer !== null) return;
+    if (!this.running || this.reconnectTimer !== null) return;
     delay ??= this.backoff();
     console.warn(`gateway_reconnect_scheduled attempt=${this.attempts} delay_s=${(delay / 1000).toFixed(1)}`);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.closeSocket(4000, "reconnect");
-      this.hooks.background(this.connect());
+      this.options.background(this.connect());
     }, delay);
   }
 }
