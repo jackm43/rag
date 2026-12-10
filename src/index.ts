@@ -34,7 +34,7 @@ export default {
     return Response.json(await control(gateway(env)));
   },
 
-  // The jobs queue: gateway events and slow commands, one job per invocation.
+  // The jobs queue: link reply deletes and slow commands, one job per invocation.
   queue: consume,
 
   // Every minute: a fresh or reset gateway object starts within a minute of a deploy.

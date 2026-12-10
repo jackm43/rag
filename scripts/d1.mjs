@@ -9,10 +9,10 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import config from "../cloudflare.config.ts";
+import { database } from "../cloudflare.config.ts";
 import { parseSettings } from "../src/settings.ts";
 
-const databaseId = config.worker.env.DB.id;
+const databaseId = database.id;
 const [command, ...args] = process.argv.slice(2);
 
 function cf(...argv) {

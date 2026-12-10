@@ -1,11 +1,12 @@
 # Working in this repo
 
-Read [README.md](README.md) first. The bot is one TypeScript Cloudflare Worker, `ragbot-worker`,
-with a `DiscordGateway` Durable Object that holds the gateway socket. The object and the
-interaction handler enqueue work to the `ragbot-jobs` queue, which the same Worker consumes; all
-Ragbot logic for gateway events and slow commands runs there. There are no service bindings or
-webhook hops.
-It deploys with the `cf` CLI from `cloudflare.config.ts`.
+Read [README.md](README.md) first. The bot is two TypeScript Cloudflare Workers from one
+codebase and one `cloudflare.config.ts`: `ragbot-worker` (interactions, the `DiscordGateway`
+Durable Object that holds the gateway socket, and the `ragbot-jobs` queue consumer) and
+`ragbot-handlers` (`--mode handlers`: chat answers and link replies). The gateway object calls
+`ragbot-handlers` over a service binding for latency-sensitive work and enqueues the rest; slow
+commands are enqueued by the interaction handler. `pnpm run deploy` deploys both with the `cf`
+CLI, handlers first.
 
 ## Ground rules
 
@@ -37,8 +38,9 @@ It deploys with the `cf` CLI from `cloudflare.config.ts`.
   verification and the gateway control bearer check.
 - `src/gateway.ts`: the `DiscordGateway` Durable Object (lifecycle, the cheap event filters,
   link reply memory) and the `gateway(env)` stub.
+- `src/handlers.ts`: the `ragbot-handlers` Worker's `WorkerEntrypoint` (`chat`, `unfurl`).
 - `src/jobs.ts`: the `ragbot-jobs` queue: the `Job` types, `enqueue`, and the consumer that
-  claims and runs each job (chat, link replies, slow commands).
+  claims and runs each job (link reply deletes, slow commands).
 - `src/commands.ts`: the `commands` registry, used for both dispatch and registration.
 - `src/chat.ts`: mentions and replies. `src/ai.ts`: model calls.
 - `src/unfurl.ts`: link fixing (proxy `replacements`, tracking cleanup, link replies), ported
@@ -81,7 +83,7 @@ module graph must stay free of `cloudflare:workers` imports and non-erasable Typ
 - Keep the class name `DiscordGateway` (SQLite storage, declared in `exports` in
   `cloudflare.config.ts`, with the `DiscordGatewayDO` deleted tombstone), the singleton
   `discord-gateway-v2`, the storage keys `gatewaySession`, `gatewayStopped` and `gatewayFatal`,
-  and the SQLite table `link_replies`. Renaming or removing the class
+  and the SQLite tables `processed_messages` and `link_replies`. Renaming or removing the class
   needs a tombstone in `exports`. Never store credentials in Durable Object storage.
 - The gateway runs unless stopped or fatal; empty storage means run, and nothing must be needed
   after a deploy. An operator stop persists until `/gateway/start`. Fatal (close codes 4004 and
@@ -90,14 +92,20 @@ module graph must stay free of `cloudflare:workers` imports and non-erasable Typ
   limit (`GET /gateway/bot`) before every IDENTIFY. Cron, the watchdog and interaction nudges
   never bypass a pending reconnect; the watchdog is armed only while the gateway should run.
   Clear `gatewaySession` when Discord invalidates the session or on stop.
-- Message handling is at most once. The gateway object enqueues only messages that may need
-  Ragbot, so ordinary guild traffic writes nothing. The consumer acks each message before its job
-  runs and claims the job's key in D1 `job_claims` before acting; a taken key or a failed claim
-  drops the job. Never retry a failed `send` or a job that may have posted.
-- The gateway object runs no Ragbot logic beyond cheap synchronous filters and its own storage,
-  and never waits on a job: enqueue in the background. Jobs run in the consumer, one per
-  invocation (batch size 1); a job that needs object state gets it in its body or calls a narrow
-  object method (`rememberLinkReply`).
+- Message handling is at most once. The gateway object claims a `processed_messages` row before
+  calling `ragbot-handlers`, and only for messages that may need Ragbot, so ordinary guild
+  traffic writes nothing. The queue consumer acks each message before its job runs and claims
+  the job's key in D1 `job_claims` before acting; a taken key or a failed claim drops the job.
+  Never retry a failed handler call, a failed `send`, or a job that may have posted.
+- The gateway object runs no Ragbot logic beyond cheap synchronous filters, the early typing
+  indicator and its own storage, and never waits on a handler or job: call and enqueue in the
+  background. Latency-sensitive gateway work goes to `ragbot-handlers`, whose methods finish
+  their work before returning (no `waitUntil`; the object's pending call keeps them alive) and
+  return what the object must store. Work that must outlive its sender (slow commands) or is not
+  latency-sensitive goes to the queue, one job per invocation.
+- `ragbot-handlers` gets only the bindings its code reads (bot token, D1, AI, application ID).
+  `Env` is generated from the gateway branch of the config, so handler code must not read the
+  gateway-only bindings.
 - Durable Object handler names (`fetch`, `alarm`, `connect`, `webSocket*`) and
   `WorkerEntrypoint` handler names (`fetch`, `scheduled`, `queue`, `tail`, …) are reserved; do
   not reuse them for other methods.

@@ -1,16 +1,13 @@
-// The jobs queue: everything that talks to Discord or the AI for an event runs here, one job per
-// consumer invocation. The gateway object and the interaction handler only enqueue.
-import type { APIChatInputApplicationCommandInteraction, GatewayMessageCreateDispatchData } from "discord-api-types/v10";
+// The jobs queue: work that is not latency-sensitive and must outlive its sender, one job per
+// consumer invocation. Chat and link replies go to ragbot-handlers instead (src/handlers.ts),
+// because the queue takes seconds to deliver.
+import type { APIChatInputApplicationCommandInteraction } from "discord-api-types/v10";
 import { errorType } from "./ai.ts";
-import { handleMessage } from "./chat.ts";
 import { dispatch } from "./commands.ts";
 import { reply } from "./discord.ts";
-import { gateway } from "./gateway.ts";
-import { dropLinkReply, unfurl } from "./unfurl.ts";
+import { dropLinkReply } from "./unfurl.ts";
 
 export type Job =
-  | { kind: "chat"; message: GatewayMessageCreateDispatchData; botUserId: string | null }
-  | { kind: "unfurl"; message: GatewayMessageCreateDispatchData }
   | { kind: "drop_link_reply"; channelId: string; replyId: string }
   | { kind: "command"; interaction: APIChatInputApplicationCommandInteraction };
 
@@ -20,12 +17,9 @@ export type Job =
  */
 export const enqueue = (env: Env, job: Job) => env.JOBS.send(job);
 
-/** One key per Discord event, so a gateway replay and a queue redelivery claim the same row. */
+/** One key per Discord event, so a queue redelivery claims the same row. */
 function claimKey(job: Job) {
   switch (job.kind) {
-    case "chat":
-    case "unfurl":
-      return `${job.kind}:${job.message.id}`;
     case "drop_link_reply":
       return `drop_link_reply:${job.replyId}`;
     case "command":
@@ -73,14 +67,6 @@ async function claim(env: Env, key: string) {
 
 async function run(env: Env, job: Job) {
   switch (job.kind) {
-    case "chat":
-      return handleMessage(env, job.message, job.botUserId);
-    case "unfurl": {
-      const replyId = await unfurl(env, job.message);
-      // The gateway object remembers it for a day, so an edit or delete of the source can remove it.
-      if (replyId) await gateway(env).rememberLinkReply(job.message.id, job.message.channel_id, replyId);
-      return;
-    }
     case "drop_link_reply":
       return dropLinkReply(env, job.channelId, job.replyId);
     case "command":
