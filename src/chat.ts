@@ -1,30 +1,38 @@
 // Mentions of Ragbot and replies to it: explicit reply context in, one AI reply out.
+import type { APIMessage, GatewayMessageCreateDispatchData, MessageType } from "discord-api-types/v10";
 import { chat, generateImage, PICTURE_TOOL, recordPicture, type Attribution } from "./ai.ts";
-import { botRoles, getMessage, guildAllowed, postMessage, sendTyping } from "./discord.ts";
-import type { Env } from "./index.ts";
+import { botRoles, getMessage, postReply, sendTyping } from "./discord.ts";
 import type { ToolCall } from "./lib/ai.ts";
-import { displayName, MENTION } from "./lib/discord/messages.ts";
-import { truncate } from "./lib/discord/rest.ts";
+import { displayName, MENTION, MessageFlags, truncate } from "./lib/discord/messages.ts";
 import { loadSettings, type Settings } from "./settings.ts";
 import { isLinkReply } from "./unfurl.ts";
 
 // The model alone picks pictures too eagerly (a greeting, a pun), so only offer the tool when the
 // message itself asks for an image.
 const PICTURE_REQUEST = /\b(?:draw|drawing|sketch|paint|picture|pic|pics|image|images|photo|photos|illustrat\w*|render|bicture)\b/i;
+// Slash command responses; discord-api-types is type-only, so the value is mirrored here.
+const CHAT_INPUT_COMMAND = 20 satisfies MessageType;
 
+type Message = GatewayMessageCreateDispatchData | APIMessage;
 type Job = {
   attribution: Attribution;
   prompt: string;
   botUserId: string;
   replyId?: string;
   replyChannel: string;
-  source: any;
+  source: Message;
 };
 
+/**
+ * A cheap, synchronous pre-check: could this message address Ragbot? Only replies and messages
+ * with a mention qualify; `handleMessage` decides for real.
+ */
+export const mayAddress = (message: GatewayMessageCreateDispatchData) =>
+  Boolean(message.message_reference || message.mentions.length || message.mention_roles.length || message.content.includes("<@"));
+
 /** Handle a gateway MESSAGE_CREATE; only mentions of the bot and replies to it are answered. */
-export async function handleMessage(env: Env, message: any, botUserId: string | null) {
-  if (message.author.bot || !botUserId) return;
-  if (!guildAllowed(env, message.guild_id) || !message.content.replace(MENTION, " ").trim()) return;
+export async function handleMessage(env: Env, message: GatewayMessageCreateDispatchData, botUserId: string | null) {
+  if (!botUserId || !message.content.replace(MENTION, " ").trim()) return;
   const startedAt = Date.now();
   let job: Job | null;
   try {
@@ -36,10 +44,10 @@ export async function handleMessage(env: Env, message: any, botUserId: string | 
   if (job) await answer(env, job, startedAt);
 }
 
-async function resolve(env: Env, message: any, botUserId: string): Promise<Job | null> {
-  const channelId: string = message.channel_id;
-  const replyId: string | undefined = message.message_reference?.message_id;
-  const replyChannel: string = message.message_reference?.channel_id ?? channelId;
+async function resolve(env: Env, message: GatewayMessageCreateDispatchData, botUserId: string): Promise<Job | null> {
+  const channelId = message.channel_id;
+  const replyId = message.message_reference?.message_id;
+  const replyChannel = message.message_reference?.channel_id ?? channelId;
   let referenced = message.referenced_message;
   if (replyId && replyChannel === channelId && referenced == null) {
     try {
@@ -52,8 +60,8 @@ async function resolve(env: Env, message: any, botUserId: string): Promise<Job |
   // Replies to Ragbot count even when the author switched Discord's reply ping off.
   // Replies to a link reply discuss the link, not Ragbot.
   const replyingToBot = replyChannel === channelId && referenced?.author.id === botUserId && !isLinkReply(referenced);
-  const users = new Set<string>(message.mentions?.map((user: any) => user.id));
-  const roles = new Set<string>(message.mention_roles);
+  const users = new Set(message.mentions.map((user) => user.id));
+  const roles = new Set(message.mention_roles);
   for (const [, marker, id] of truncate(message.content, 4000).matchAll(MENTION)) {
     (marker === "&" ? roles : users).add(id);
   }
@@ -81,23 +89,25 @@ async function resolve(env: Env, message: any, botUserId: string): Promise<Job |
 }
 
 // Speaker names replace mentions; attachment labels name files without claiming their contents.
-function messageText(message: any, botUserId: string) {
-  const names = new Map<string, string>(message.mentions?.map((user: any) => [user.id, displayName(user)]));
+function messageText(message: Message, botUserId: string) {
+  const names = new Map(message.mentions.map((user) => [user.id, displayName(user)]));
   const text = message.content
     .replace(MENTION, (_: string, marker: string, id: string) =>
       id === botUserId ? "" : (names.get(id) ?? (marker === "&" ? "[role]" : "[user]")),
     )
     .trim();
-  const attachments = (message.attachments ?? [])
-    .slice(0, 5)
-    .map((file: any) => `[attachment: ${file.filename}; contents not provided]`);
+  const attachments = message.attachments.slice(0, 5).map((file) => `[attachment: ${file.filename}; contents not provided]`);
   return truncate([text, ...attachments].filter(Boolean).join("\n"), 4000);
 }
+
+/** Slash command results and link replies are Ragbot's messages, but not conversation. */
+const isCommandResult = (message: APIMessage) =>
+  message.interaction_metadata != null || message.type === CHAT_INPUT_COMMAND || isLinkReply(message);
 
 /** Follow the explicit reply chain only; never widen a request to nearby channel chatter. */
 async function conversation(env: Env, job: Job, historyLimit: number) {
   const { attribution } = job;
-  const chain: any[] = [];
+  const chain: APIMessage[] = [];
   const seen = new Set([attribution.messageId]);
   let referenceId = job.replyId;
   let channelId = job.replyChannel;
@@ -122,7 +132,9 @@ async function conversation(env: Env, job: Job, historyLimit: number) {
     channelId = referenced.message_reference?.channel_id ?? attribution.channelId;
   }
   const ordered = chain.reverse();
-  const names = new Map<string, string>(ordered.map((message) => [message.author.id, displayName(message.author, message.member?.nick)]));
+  // Fetched messages carry no member; gateway ones may.
+  const nick = (message: Message) => ("member" in message ? message.member?.nick : null);
+  const names = new Map(ordered.map((message) => [message.author.id, displayName(message.author, nick(message))]));
   names.set(attribution.userId, attribution.username);
   const messages = [];
   for (const message of ordered) {
@@ -130,8 +142,7 @@ async function conversation(env: Env, job: Job, historyLimit: number) {
     if (!content) continue;
     if (message.author.id !== job.botUserId) {
       messages.push({ role: "user", content: `${names.get(message.author.id)}: ${content}` });
-    } else if (!/\bjust ragged\./.test(content) && !content.startsWith("Ragboard\n") && !isLinkReply(message)) {
-      // Command results are not conversation.
+    } else if (!isCommandResult(message)) {
       messages.push({ role: "assistant", content });
     }
   }
@@ -144,7 +155,8 @@ async function createPicture(env: Env, settings: Settings, calls: ToolCall[], at
   const call = calls.find((candidate) => candidate.name === PICTURE_TOOL.name);
   const prompt = typeof call?.args.prompt === "string" ? truncate(call.args.prompt.trim(), 2000) : "";
   if (!prompt) return null;
-  const source = { ...attribution, kind: "bicture" };
+  // Recorded apart from /bicture (`kind = 'bicture'`) and from the text reply (`channel_reply`).
+  const source = { ...attribution, kind: "chat_picture" };
   const startedAt = Date.now();
   let model = "unknown";
   try {
@@ -182,15 +194,16 @@ async function answer(env: Env, job: Job, startedAt: number) {
   let usage: Record<string, number | null> = {};
   const stopTyping = keepTyping(env, attribution.channelId);
   try {
-    const aiStart = Date.now();
     const settings = await loadSettings(env.DB);
     const messages = await conversation(env, job, settings.chat.historyLimit);
     const system = { role: "system", content: settings.chat.prompt.trim() };
     const tools = PICTURE_REQUEST.test(job.prompt) ? [PICTURE_TOOL] : [];
+    const aiStart = Date.now();
     const result = await chat(env, settings, [system, ...messages], attribution, tools);
+    // The chat model's time only; a picture is recorded with its own duration.
+    aiDuration = Date.now() - aiStart;
     ({ model, usage } = result);
     const picture = await createPicture(env, settings, result.toolCalls, attribution);
-    aiDuration = Date.now() - aiStart;
     // Keep the model's text and formatting; only enforce the length limit and an empty fallback.
     // A failed picture says so instead of the model's text, which may promise an image.
     if (picture && !picture.files.length) responseText = picture.caption;
@@ -198,14 +211,18 @@ async function answer(env: Env, job: Job, startedAt: number) {
     // The picture prompt is the model's working text, so a picture with no reply text posts alone.
     else responseText = picture ? "" : "I could not generate a response.";
     stopTyping();
-    const response = await postMessage(env, attribution.channelId, responseText, attribution.messageId, picture?.files);
+    const response = await postReply(env, attribution.channelId, responseText, attribution.messageId, {
+      flags: MessageFlags.SUPPRESS_EMBEDS,
+      files: picture?.files,
+    });
     if (!response.ok) throw new Error(`discord_channel_post_failed_${response.status}`);
   } catch (caught) {
-    stopTyping();
     status = "error";
     // Third-party errors can contain credential-bearing URLs or payloads; record only the type.
     error = caught instanceof Error ? caught.name : "Error";
     console.error(`ai_job_failed error_type=${error}`);
+  } finally {
+    stopTyping();
   }
   try {
     await env.DB.prepare(

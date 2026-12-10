@@ -1,29 +1,27 @@
 // AI settings: one revisioned D1 row holding a typed document, checked on every read and save.
+import { API_FORMATS, type ApiFormat } from "./lib/ai.ts";
 import { isObject } from "./lib/json.ts";
 
 const SETTINGS_SQL = "SELECT revision, document FROM ai_runtime_settings WHERE id = 1";
-export const IMAGE_PARAMETERS = ["response_format", "aspect_ratio", "quality", "resolution"];
-const API_FORMATS = ["chat-completions", "responses"] as const;
+const IMAGE_PARAMETERS = ["response_format", "aspect_ratio", "quality", "resolution"];
 const REASONING_EFFORTS = ["low", "medium", "high", "xhigh"];
 const HISTORY_LIMIT_MAX = 12;
 
-export type ChatSettings = {
-  model: string;
-  prompt: string;
-  apiFormat: (typeof API_FORMATS)[number];
-  temperature: number;
-  temperatureSupported: boolean;
-  historyLimit: number;
-  reasoningEffort?: string;
-  gatewayId?: string;
-};
-export type ImageProfile = { model: string; gatewayId?: string; parameters: Record<string, string> };
 export type Settings = {
   schemaVersion: 3;
   revision: string;
   updatedAt?: string;
-  chat: ChatSettings;
-  image: { activeProfile: string; profiles: Record<string, ImageProfile> };
+  chat: {
+    model: string;
+    prompt: string;
+    apiFormat: ApiFormat;
+    temperature: number;
+    temperatureSupported: boolean;
+    historyLimit: number;
+    reasoningEffort?: string;
+    gatewayId?: string;
+  };
+  image: { activeProfile: string; profiles: Record<string, { model: string; gatewayId?: string; parameters: Record<string, string> }> };
 };
 
 class SettingsError extends Error {

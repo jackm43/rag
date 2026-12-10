@@ -68,25 +68,8 @@ export async function discordFetch(url: string, init: RequestInit = {}): Promise
   }
 }
 
-// Names follow Oceanic's Constants (MIT, OceanicJS/Oceanic).
-export const MessageFlags = { SUPPRESS_EMBEDS: 1 << 2, SUPPRESS_NOTIFICATIONS: 1 << 12 } as const;
-
 export function botRequest(token: string, path: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   headers.set("authorization", `Bot ${token}`);
   return discordFetch(API + path, { ...init, headers });
-}
-
-/** Gateway URL and the daily IDENTIFY budget (`session_start_limit`). */
-export async function getGatewayBot(token: string): Promise<any> {
-  const response = await botRequest(token, "/gateway/bot");
-  if (!response.ok) throw new Error(`Discord API request failed (${response.status})`);
-  return response.json();
-}
-
-// Discord limits count UTF-16 code units; never split a surrogate pair.
-export function truncate(text: string, limit: number) {
-  if (text.length <= limit) return text;
-  const code = text.charCodeAt(limit - 1);
-  return text.slice(0, code >= 0xd800 && code < 0xdc00 ? limit - 1 : limit);
 }

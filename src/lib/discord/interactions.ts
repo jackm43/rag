@@ -1,18 +1,19 @@
 // Discord interaction request verification: Ed25519 over the timestamp plus the exact body.
+import type { APIInteraction, InteractionResponseType, InteractionType } from "discord-api-types/v10";
 
-// Names follow Oceanic's Constants (MIT, OceanicJS/Oceanic).
-export const InteractionTypes = { PING: 1, APPLICATION_COMMAND: 2 } as const;
+// discord-api-types is type-only here, so the values Ragbot uses are mirrored and checked against it.
+export const InteractionTypes = { PING: 1, APPLICATION_COMMAND: 2 } as const satisfies Record<string, InteractionType>;
 export const InteractionResponseTypes = {
   PONG: 1,
   CHANNEL_MESSAGE_WITH_SOURCE: 4,
   DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE: 5,
-} as const;
+} as const satisfies Record<string, InteractionResponseType>;
 
 /**
  * Read a signed interaction request. Returns 401 for a bad or stale signature (checked before
  * anything is parsed), 400 for an unparseable body, or the parsed interaction.
  */
-export async function readInteraction(request: Request, publicKey: string): Promise<any> {
+export async function readInteraction(request: Request, publicKey: string): Promise<APIInteraction | 400 | 401> {
   const body = await request.arrayBuffer();
   if (!(await verified(request.headers, body, publicKey))) return 401;
   try {

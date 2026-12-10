@@ -1,20 +1,20 @@
 // Ragbot's Discord calls: lookups, pingless replies and interaction responses.
-import type { Env } from "./index.ts";
-import { interactionMessage, messageBody, type Attachment } from "./lib/discord/messages.ts";
-import { botRequest, MessageFlags, truncate } from "./lib/discord/rest.ts";
+import type { APIGuildMember, APIMessage, APIUser } from "discord-api-types/v10";
+import { interactionMessage, messageBody, MessageFlags, truncate, type Attachment } from "./lib/discord/messages.ts";
+import { botRequest } from "./lib/discord/rest.ts";
 
 // Deleted or unknown resources resolve to null.
-async function find(env: Env, path: string): Promise<any> {
+async function find<T>(env: Env, path: string): Promise<T | null> {
   const response = await botRequest(env.DISCORD_BOT_TOKEN, path);
   return response.ok ? response.json() : null;
 }
 
 export const getMessage = (env: Env, channelId: string, messageId: string) =>
-  find(env, `/channels/${channelId}/messages/${messageId}`);
+  find<APIMessage>(env, `/channels/${channelId}/messages/${messageId}`);
 
 export async function username(env: Env, userId: string): Promise<string | null> {
   try {
-    return (await find(env, `/users/${userId}`))?.username ?? null;
+    return (await find<APIUser>(env, `/users/${userId}`))?.username ?? null;
   } catch {
     return null;
   }
@@ -27,7 +27,7 @@ export async function botRoles(env: Env, guildId: string, botUserId: string): Pr
   const cached = roleCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.roles;
   try {
-    const member = await find(env, `/guilds/${guildId}/members/${botUserId}`);
+    const member = await find<APIGuildMember>(env, `/guilds/${guildId}/members/${botUserId}`);
     if (member) {
       roleCache.set(key, { roles: member.roles, expires: Date.now() + 300_000 });
       return member.roles;
@@ -38,26 +38,24 @@ export async function botRoles(env: Env, guildId: string, botUserId: string): Pr
   return cached?.roles ?? [];
 }
 
-/** Reply in a channel without pinging anyone or unfurling links; the text is sent as given. */
-export function postMessage(env: Env, channelId: string, content: string, replyTo: string, files: Attachment[] = []) {
+/**
+ * Reply in a channel without pinging anyone; the text is sent as given. AI replies pass
+ * SUPPRESS_EMBEDS to hide link previews; link replies pass SUPPRESS_NOTIFICATIONS.
+ */
+export function postReply(
+  env: Env,
+  channelId: string,
+  content: string,
+  replyTo: string,
+  { flags, files = [] }: { flags: number; files?: Attachment[] },
+) {
   const payload = {
     content,
     allowed_mentions: { parse: [], replied_user: false },
-    flags: MessageFlags.SUPPRESS_EMBEDS,
+    flags,
     message_reference: { message_id: replyTo, fail_if_not_exists: false },
   };
   return botRequest(env.DISCORD_BOT_TOKEN, `/channels/${channelId}/messages`, { method: "POST", ...messageBody(payload, files) });
-}
-
-/** Reply with fixed links: embeds stay on, nobody is pinged or notified. */
-export function postLinks(env: Env, channelId: string, content: string, replyTo: string) {
-  const payload = {
-    content,
-    allowed_mentions: { parse: [], replied_user: false },
-    flags: MessageFlags.SUPPRESS_NOTIFICATIONS,
-    message_reference: { message_id: replyTo, fail_if_not_exists: false },
-  };
-  return botRequest(env.DISCORD_BOT_TOKEN, `/channels/${channelId}/messages`, { method: "POST", ...messageBody(payload) });
 }
 
 /** Hide a message's embeds; needs Manage Messages for other users' messages. */
@@ -74,14 +72,19 @@ export const deleteMessage = (env: Env, channelId: string, messageId: string) =>
 export const sendTyping = (env: Env, channelId: string) =>
   botRequest(env.DISCORD_BOT_TOKEN, `/channels/${channelId}/typing`, { method: "POST" });
 
+/** An interaction message body that pings only `users`. */
+export const replyPayload = (content: string, users?: string[]) => ({
+  content: truncate(content, 2000),
+  allowed_mentions: { parse: [], users },
+});
+
 /** Edit the deferred interaction reply, or post a follow-up, pinging only `users`. */
 export async function reply(
-  interaction: any,
+  interaction: { application_id: string; token: string },
   content: string,
   { users, files = [], followup = false }: { users?: string[]; files?: Attachment[]; followup?: boolean } = {},
 ) {
-  const payload = { content: truncate(content, 2000), allowed_mentions: { parse: [], users } };
-  const response = await interactionMessage(interaction, payload, { files, followup });
+  const response = await interactionMessage(interaction, replyPayload(content, users), { files, followup });
   if (!response.ok) {
     const error: any = await response.json().catch(() => null);
     console.warn(`interaction_write_rejected status=${response.status} code=${error?.code ?? null}`);

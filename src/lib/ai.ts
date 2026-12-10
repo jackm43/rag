@@ -1,7 +1,8 @@
 // Model request and response shapes for Chat Completions, Responses and Workers AI. No Ragbot logic.
 import { isObject } from "./json.ts";
 
-export type ApiFormat = "chat-completions" | "responses";
+export const API_FORMATS = ["chat-completions", "responses"] as const;
+export type ApiFormat = (typeof API_FORMATS)[number];
 export type Tool = { name: string; description: string; parameters: object };
 export type ToolCall = { name: string; args: Record<string, any> };
 

@@ -24,8 +24,9 @@ export default defineConfig({
 			"ragbot.jsmunro.me",
 		],
 		triggers: [
+			// Every minute, so the gateway starts by itself within a minute of a deploy.
 			triggers.scheduled({
-				schedule: "*/15 * * * *",
+				schedule: "* * * * *",
 			}),
 		],
 		env: {

@@ -1,26 +1,46 @@
 // Slash commands: `definitions` is what Discord registers and `dispatch` runs them.
+import type {
+  APIApplicationCommandBasicOption,
+  APIApplicationCommandInteractionDataBasicOption,
+  APIChatInputApplicationCommandInteraction,
+  ApplicationCommandOptionType,
+  RESTPutAPIApplicationGuildCommandsJSONBody,
+} from "discord-api-types/v10";
 import { generateImage, pictureCaption, recordPicture, type Attribution } from "./ai.ts";
 import { guildAllowed, reply, username } from "./discord.ts";
-import type { Env } from "./index.ts";
 import { displayName, type Attachment } from "./lib/discord/messages.ts";
 import { loadSettings } from "./settings.ts";
 
 const MODS_ROLE_ID = "457695154892177418";
 const ADMIN_IDS = new Set(["107426926909517824", "116163000339136518", "102637456385392640", "114128631474683907"]);
+// Discord hides these commands from members without Moderate Members. It only hides them: the
+// role and allowlist checks below still decide. Server admins can change this per command under
+// Server Settings > Integrations.
+const MODERATOR_PERMISSIONS = String(1n << 40n);
 
+// discord-api-types is type-only here, so the option types Ragbot uses are mirrored and checked against it.
+const OptionType = { STRING: 3, USER: 6 } as const satisfies Record<string, ApplicationCommandOptionType>;
+
+type Interaction = APIChatInputApplicationCommandInteraction;
 type Context = ReturnType<typeof context>;
 type Command = {
   description: string;
-  options?: object[];
+  options?: APIApplicationCommandBasicOption[];
   admin?: boolean; // limited to ADMIN_IDS
   role?: string; // guild role required to run it
+  permissions?: string; // default_member_permissions: who sees the command in Discord
   slow?: boolean; // runs in the Durable Object instead of inside the interaction request
   run(ctx: Context): Promise<unknown>;
 };
 
-const user = (description: string) => ({ type: 6, name: "user", description, required: true });
-const text = (name: string, description: string, max_length: number, min_length = 1) => ({
-  type: 3,
+const user = (description: string): APIApplicationCommandBasicOption => ({
+  type: OptionType.USER,
+  name: "user",
+  description,
+  required: true,
+});
+const text = (name: string, description: string, max_length: number, min_length = 1): APIApplicationCommandBasicOption => ({
+  type: OptionType.STRING,
   name,
   description,
   required: true,
@@ -78,6 +98,7 @@ export const commands: Record<string, Command> = {
     description: "Undo the last rag recorded against a user",
     options: [user("User whose last rag should be undone")],
     role: MODS_ROLE_ID,
+    permissions: MODERATOR_PERMISSIONS,
     async run({ env, option, reply }) {
       const target = option("user");
       const latest = await env.DB.prepare("SELECT id FROM rag_events WHERE ragged_user_id = ? ORDER BY id DESC LIMIT 1")
@@ -99,12 +120,12 @@ export const commands: Record<string, Command> = {
     description: "Temporarily block a user from using /rag",
     options: [user("User to block from /rag"), text("timeframe", "Examples: 5m, 1h, 1d. Use only m, h, or d.", 12, 2)],
     role: MODS_ROLE_ID,
+    permissions: MODERATOR_PERMISSIONS,
     async run({ env, invoker, option, reply, targetName }) {
       const target = option("user");
+      // max_length 12 keeps the number exact; the 365d cap below bounds the rest.
       const match = /^([1-9][0-9]*)([mhd])$/.exec(option("timeframe").toLowerCase());
-      if (!match || match[1].length > 16 || Number(match[1]) > Number.MAX_SAFE_INTEGER) {
-        return reply("Timeframe must use minutes, hours, or days, like 5m, 1h, or 1d.");
-      }
+      if (!match) return reply("Timeframe must use minutes, hours, or days, like 5m, 1h, or 1d.");
       const seconds = Number(match[1]) * { m: 60, h: 3600, d: 86400 }[match[2] as "m" | "h" | "d"];
       if (seconds > 365 * 86400) return reply("Timeframe must be 365d or less.");
       await env.DB.prepare(
@@ -120,6 +141,7 @@ export const commands: Record<string, Command> = {
     description: "Remove a user's current /rag ban",
     options: [user("User to allow back onto /rag")],
     admin: true,
+    permissions: MODERATOR_PERMISSIONS,
     async run({ env, option, reply }) {
       const target = option("user");
       const { meta } = await env.DB.prepare("DELETE FROM rag_command_bans WHERE banned_user_id = ? AND expires_at > ?")
@@ -166,17 +188,26 @@ export const commands: Record<string, Command> = {
   },
 };
 
-export const definitions = Object.entries(commands).map(([name, { description, options }]) => ({ name, description, options }));
+export const definitions: RESTPutAPIApplicationGuildCommandsJSONBody = Object.entries(commands).map(
+  ([name, { description, options, permissions }]) => ({
+    name,
+    description,
+    options,
+    ...(permissions && { default_member_permissions: permissions }),
+  }),
+);
 
 type Send = (content: string, options?: { users?: string[]; files?: Attachment[] }) => Promise<boolean>;
 
-function context(env: Env, interaction: any, send: Send) {
-  const invoker = interaction.member?.user ?? interaction.user;
+function context(env: Env, interaction: Interaction, send: Send) {
+  // Guild interactions carry `member`, DMs `user`; one is always present.
+  const invoker = (interaction.member?.user ?? interaction.user)!;
+  // Ragbot's commands only have basic options (no subcommands).
+  const options = (interaction.data.options ?? []) as APIApplicationCommandInteractionDataBasicOption[];
   return {
     env,
     invoker,
-    option: (name: string): string =>
-      String(interaction.data.options?.find((option: any) => option.name === name)?.value ?? "").trim(),
+    option: (name: string): string => String(options.find((option) => option.name === name)?.value ?? "").trim(),
     reply: send,
     attribution: (kind: string): Attribution => ({
       kind,
@@ -194,7 +225,7 @@ function context(env: Env, interaction: any, send: Send) {
 const find = (name: string) => (Object.hasOwn(commands, name) ? commands[name] : undefined);
 
 /** Slow commands run in the Durable Object; the rest run inside the interaction request. */
-export const isSlow = (interaction: any) => find(interaction.data.name)?.slow === true;
+export const isSlow = (interaction: Interaction) => find(interaction.data.name)?.slow === true;
 
 /**
  * Run a verified command. Replies edit the deferred response unless `send` says otherwise.
@@ -202,18 +233,19 @@ export const isSlow = (interaction: any) => find(interaction.data.name)?.slow ==
  */
 export async function dispatch(
   env: Env,
-  interaction: any,
+  interaction: Interaction,
   send: Send = (content, options) => reply(interaction, content, options),
 ) {
   const ctx = context(env, interaction, send);
-  const name: string = interaction.data.name;
+  const name = interaction.data.name;
   const command = find(name);
   try {
     if (!guildAllowed(env, interaction.guild_id)) await ctx.reply("This bot only works in its home server.");
     else if (!command) await ctx.reply("Unknown command.");
     else if (command.admin && !ADMIN_IDS.has(ctx.invoker.id)) await ctx.reply(`You are not allowed to use /${name}.`);
     else if (command.role && !interaction.member?.roles.includes(command.role)) {
-      await ctx.reply(`You are not allowed to use /${name}. The Mods role is required.`);
+      // A role mention names the role without pinging it (replies allow no role pings).
+      await ctx.reply(`You need the <@&${command.role}> role to use /${name}.`);
     } else await command.run(ctx);
   } catch {
     console.error("command_execute_failed");
