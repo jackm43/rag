@@ -1,16 +1,16 @@
-// One Durable Object holds Ragbot's Discord gateway session. It filters and claims events and
-// relays them to the Worker's `Handlers` entrypoint, which runs all Ragbot logic.
+// One Durable Object holds Ragbot's Discord gateway session. It filters events cheaply and
+// enqueues the ones that may need Ragbot; the jobs queue consumer runs all Ragbot logic.
 import { DurableObject } from "cloudflare:workers";
 import type { GatewayMessageCreateDispatchData, GatewayMessageUpdateDispatchData } from "discord-api-types/v10";
 import { errorType } from "./ai.ts";
 import { mayAddress } from "./chat.ts";
 import { guildAllowed } from "./discord.ts";
-import type { Handlers } from "./handlers.ts";
+import { enqueue, type Job } from "./jobs.ts";
 import { GatewayConnection, Intents, type Session } from "./lib/discord/gateway.ts";
 import { fixLinks, wantsUnfurl } from "./unfurl.ts";
 
 const WATCHDOG_MS = 60_000;
-const MARKER_TTL_MS = 86_400_000;
+const LINK_REPLY_TTL_MS = 86_400_000;
 // Cron retries after a fatal error at most this often, so a bad intent or shard setting cannot
 // spend the daily IDENTIFY budget.
 const FATAL_RETRY_MS = 15 * 60_000;
@@ -57,9 +57,9 @@ export class DiscordGateway extends DurableObject<Env> {
 
   // A restarted object resumes the stored session; Discord replays the events it missed.
   private async restore() {
+    // Dedupe moved to D1 `job_claims`, which the queue consumer checks.
     this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS processed_messages (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
-      CREATE INDEX IF NOT EXISTS processed_messages_at ON processed_messages (at);
+      DROP TABLE IF EXISTS processed_messages;
       CREATE TABLE IF NOT EXISTS link_replies (
         message_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, reply_id TEXT NOT NULL, at INTEGER NOT NULL
       );
@@ -124,12 +124,15 @@ export class DiscordGateway extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Relay a deferred slash command. The interaction request's waitUntil ends 30 s after its
-   * response, but a call this object keeps pending lasts until the command finishes.
-   */
-  async runCommand(interaction: Parameters<Handlers["command"]>[0]) {
-    this.relay("command", (handlers) => handlers.command(interaction));
+  /** Called by the unfurl job: remember a link reply so an edit or delete of the source removes it. */
+  async rememberLinkReply(messageId: string, channelId: string, replyId: string) {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO link_replies (message_id, channel_id, reply_id, at) VALUES (?, ?, ?, ?)",
+      messageId,
+      channelId,
+      replyId,
+      Date.now(),
+    );
   }
 
   private async stopped() {
@@ -156,38 +159,14 @@ export class DiscordGateway extends DurableObject<Env> {
   }
 
   private sweep() {
-    const before = Date.now() - MARKER_TTL_MS;
-    this.sql.exec("DELETE FROM processed_messages WHERE at < ?", before);
-    this.sql.exec("DELETE FROM link_replies WHERE at < ?", before);
+    this.sql.exec("DELETE FROM link_replies WHERE at < ?", Date.now() - LINK_REPLY_TTL_MS);
   }
 
+  // Most guild messages need nothing, so filter before enqueueing; the consumer claims each job.
   private onMessageCreate(message: GatewayMessageCreateDispatchData) {
-    // Most guild messages need nothing, so filter before writing a marker.
     if (message.author.bot || !guildAllowed(this.env, message.guild_id)) return;
-    const chat = mayAddress(message);
-    const links = wantsUnfurl(message);
-    if (!chat && !links) return;
-    // At most once: the marker is written before relaying, so a replay after a resume or a
-    // duplicate delivery is dropped, and a failed relay loses that reply rather than sending
-    // it twice. SQL runs synchronously, so concurrent deliveries cannot both claim the message.
-    const claimed = this.sql
-      .exec("INSERT INTO processed_messages (id, at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING RETURNING id", message.id, Date.now())
-      .toArray().length;
-    if (!claimed) return;
-    if (chat) this.relay("chat", (handlers) => handlers.chat(message, this.connection.botUserId));
-    // Link replies are remembered for a day so an edit or delete of the source can remove them.
-    if (links) {
-      this.relay("unfurl", (handlers) => handlers.unfurl(message), (replyId) => {
-        if (!replyId) return;
-        this.sql.exec(
-          "INSERT OR REPLACE INTO link_replies (message_id, channel_id, reply_id, at) VALUES (?, ?, ?, ?)",
-          message.id,
-          message.channel_id,
-          replyId,
-          Date.now(),
-        );
-      });
-    }
+    if (mayAddress(message)) this.enqueue({ kind: "chat", message, botUserId: this.connection.botUserId });
+    if (wantsUnfurl(message)) this.enqueue({ kind: "unfurl", message });
   }
 
   // Editing every fixable link out of a message removes its link reply.
@@ -203,28 +182,17 @@ export class DiscordGateway extends DurableObject<Env> {
         messageId,
       )
       .toArray();
-    if (reply) this.relay("drop_link_reply", (handlers) => handlers.dropLinkReply(reply.channel_id, reply.reply_id));
+    if (reply) this.enqueue({ kind: "drop_link_reply", channelId: reply.channel_id, replyId: reply.reply_id });
   }
 
   /**
-   * Call the Worker's `Handlers` entrypoint over loopback RPC, a separate invocation with its own
-   * CPU limit, in the background, so the socket, heartbeats and other events never wait on a
-   * handler. The pending call keeps that invocation alive, however long it runs. Handlers log
-   * their own errors, so a failure here means the call itself failed (an exceeded limit, a
-   * reset). It is never retried: the handler may already have posted.
+   * Enqueue in the background, so the socket, heartbeats and other events never wait. A failed
+   * send is logged and dropped, never retried: it may still have been delivered.
    */
-  private relay<T>(event: string, call: (handlers: Service<Handlers>) => Promise<T>, then?: (result: T) => void) {
-    const run = async () => {
-      let result: T;
-      try {
-        result = await call((this.ctx.exports as unknown as { Handlers: Service<Handlers> }).Handlers);
-      } catch (caught) {
-        console.error(`gateway_relay_failed event=${event} error_type=${errorType(caught)}`);
-        return;
-      }
-      then?.(result);
-    };
-    this.background(run());
+  private enqueue(job: Job) {
+    this.background(
+      enqueue(this.env, job).catch((caught) => console.error(`job_enqueue_failed kind=${job.kind} error_type=${errorType(caught)}`)),
+    );
   }
 
   private background(task: Promise<unknown>) {

@@ -24,6 +24,13 @@ export default defineConfig({
 			"ragbot.jsmunro.me",
 		],
 		triggers: [
+			// Gateway events and slow commands. One job per invocation, delivered as soon as it is
+			// sent; jobs are acked before they run, so a retry only replays one that never started.
+			triggers.queue({
+				name: "ragbot-jobs",
+				maxBatchSize: 1,
+				maxBatchTimeout: 0,
+			}),
 			// Every minute, so the gateway starts by itself within a minute of a deploy.
 			triggers.scheduled({
 				schedule: "* * * * *",
@@ -44,10 +51,9 @@ export default defineConfig({
 				exportName: "DiscordGateway",
 			}),
 			AI: bindings.ai({}),
+			JOBS: bindings.queue<import("./src/jobs.ts").Job>({ name: "ragbot-jobs" }),
 		},
 		exports: {
-			// Runs relayed gateway events and slow commands; called only over loopback RPC (`ctx.exports`).
-			Handlers: exports.worker(),
 			DiscordGateway: exports.durableObject({ storage: "sqlite" }),
 			// The legacy-KV namespace of the previous class; it held only gateway state.
 			DiscordGatewayDO: exports.durableObject({ state: "deleted" }),

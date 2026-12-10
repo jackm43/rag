@@ -1,17 +1,17 @@
 // Worker entrypoint: Discord interactions, operator gateway controls, and the cron watchdog.
 // `Env` is generated from cloudflare.config.ts (`cf workers types`, run by `pnpm run typecheck`).
 import type { APIChatInputApplicationCommandInteraction } from "discord-api-types/v10";
+import { errorType } from "./ai.ts";
 import { dispatch, isSlow } from "./commands.ts";
 import { reply, replyPayload } from "./discord.ts";
 import { DiscordGateway, gateway } from "./gateway.ts";
-import { Handlers } from "./handlers.ts";
+import { consume, enqueue, type Job } from "./jobs.ts";
 import { InteractionResponseTypes, InteractionTypes, readInteraction } from "./lib/discord/interactions.ts";
 
 // Discord drops an interaction without a response within 3 s; leave room for the trip back.
 const INLINE_MS = 2000;
 
-// Handlers is reached only over loopback RPC from the gateway object (`ctx.exports`).
-export { DiscordGateway, Handlers };
+export { DiscordGateway };
 
 type Stub = ReturnType<typeof gateway>;
 const controls: Record<string, (stub: Stub) => Promise<unknown>> = {
@@ -34,6 +34,9 @@ export default {
     return Response.json(await control(gateway(env)));
   },
 
+  // The jobs queue: gateway events and slow commands, one job per invocation.
+  queue: consume,
+
   // Every minute: a fresh or reset gateway object starts within a minute of a deploy.
   async scheduled(controller, env) {
     try {
@@ -41,16 +44,20 @@ export default {
     } catch {
       console.error("gateway_cron_failed");
     }
-    // Hourly: expired /rag bans are never read again.
+    // Hourly: expired /rag bans are never read again, and a job is never redelivered after a day.
     if (new Date(controller.scheduledTime).getUTCMinutes() === 0) {
+      const now = Date.now();
       try {
-        await env.DB.prepare("DELETE FROM rag_command_bans WHERE expires_at <= ?").bind(new Date().toISOString()).run();
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM rag_command_bans WHERE expires_at <= ?").bind(new Date(now).toISOString()),
+          env.DB.prepare("DELETE FROM job_claims WHERE claimed_at < ?").bind(new Date(now - 86_400_000).toISOString()),
+        ]);
       } catch {
-        console.warn("ban_cleanup_failed");
+        console.warn("d1_cleanup_failed");
       }
     }
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<Env, Job>;
 
 async function interactions(request: Request, env: Env, ctx: ExecutionContext) {
   const interaction = await readInteraction(request, env.DISCORD_PUBLIC_KEY);
@@ -67,16 +74,14 @@ async function interactions(request: Request, env: Env, ctx: ExecutionContext) {
       // Ragbot registers only chat input commands.
       const command = interaction as APIChatInputApplicationCommandInteraction;
       if (!isSlow(command)) return answer(env, command, ctx);
-      // Defer now and hand the command to the gateway object, which runs it through Handlers and
-      // keeps the call open past this request's 30 s waitUntil window; if the handoff fails, run
-      // it here instead.
+      // Defer now and queue the command: a consumer invocation has 15 minutes, past this
+      // request's 30 s waitUntil window. A failed send is not retried (it may have been
+      // delivered); the deferred reply says so instead.
       ctx.waitUntil(
-        gateway(env)
-          .runCommand(command)
-          .catch(() => {
-            console.error("command_handoff_failed");
-            return dispatch(env, command);
-          }),
+        enqueue(env, { kind: "command", interaction: command }).catch(async (caught) => {
+          console.error(`job_enqueue_failed kind=command error_type=${errorType(caught)}`);
+          await reply(command, "Could not start that command. Try again.").catch(() => false);
+        }),
       );
       return Response.json({ type: InteractionResponseTypes.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE });
     }
