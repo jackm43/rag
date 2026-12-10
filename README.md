@@ -199,6 +199,9 @@ system prompt gets today's UTC date appended.
 - AI replies keep the model's text and formatting, are capped at 1,900 characters, fall back to
   a fixed message when empty, never ping anyone, and suppress link previews. When the answer
   fails before the reply is posted, a short failure message is posted instead.
+- The gateway object shows "Ragbot is typing…" as soon as a message certainly addresses the bot
+  (a mention of its user or application, or a reply to one of its messages), so the queue's
+  delivery delay of a few seconds is not dead air; the chat job keeps the indicator up.
 - Mentions of the bot, its application or one of its roles are stripped from the prompt.
 - Context follows the explicit reply chain in the same channel, up to `historyLimit` messages
   (at most 12); unrelated channel messages are never fetched. Pingless replies to the bot count.
