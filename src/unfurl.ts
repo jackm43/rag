@@ -11,8 +11,7 @@ const UNFURL_USER_ID = "116163000339136518";
 /** Platform hostnames (www./m./mobile. stripped) and the proxy each is rewritten to. */
 const replacements = [
   { hosts: ["twitter.com", "x.com"], proxy: "fxtwitter.com" },
-  // ddinstagram.com, the original proxy, no longer resolves; eeinstagram.com (InstaFix) is the
-  // fallback if oginstagram.com goes down.
+  // ddinstagram.com no longer resolves. eeinstagram.com (InstaFix) is also known to work.
   { hosts: ["instagram.com"], proxy: "oginstagram.com" },
 ];
 
