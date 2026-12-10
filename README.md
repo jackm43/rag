@@ -162,7 +162,7 @@ IDs, and the settings revision.
 
 For now, messages from `UNFURL_USER_ID` (`src/unfurl.ts`) with links to a host in `replacements` get one reply listing each
 link with its hostname swapped to the proxy (`x.com` → `fxtwitter.com`, `instagram.com` →
-`eeinstagram.com`, an InstaFix instance, since `ddinstagram.com` stopped resolving) and common
+`oginstagram.com`, with `eeinstagram.com` as the fallback, since `ddinstagram.com` stopped resolving) and common
 tracking parameters (`utm_*`, `fbclid`, `igshid`, `si`, …) removed. A `!` before a link
 (`!https://…` or `! https://…`), wrapping it in `<…>`, or putting it inside a `||spoiler||` skips
 it. To add a platform, add a row to `replacements`; any proxy that mirrors the original path works.
