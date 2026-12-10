@@ -5,8 +5,8 @@ import type { Env } from "./index.ts";
 import { displayName, type Attachment } from "./lib/discord/messages.ts";
 import { loadSettings } from "./settings.ts";
 
-export const MODS_ROLE_ID = "457695154892177418";
-export const ADMIN_IDS = new Set(["107426926909517824", "116163000339136518", "102637456385392640", "114128631474683907"]);
+const MODS_ROLE_ID = "457695154892177418";
+const ADMIN_IDS = new Set(["107426926909517824", "116163000339136518", "102637456385392640", "114128631474683907"]);
 
 type Context = ReturnType<typeof context>;
 type Command = {

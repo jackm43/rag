@@ -1,7 +1,7 @@
 // AI settings: one revisioned D1 row holding a typed document, checked on every read and save.
 import { isObject } from "./lib/json.ts";
 
-export const SETTINGS_SQL = "SELECT revision, document FROM ai_runtime_settings WHERE id = 1";
+const SETTINGS_SQL = "SELECT revision, document FROM ai_runtime_settings WHERE id = 1";
 export const IMAGE_PARAMETERS = ["response_format", "aspect_ratio", "quality", "resolution"];
 const API_FORMATS = ["chat-completions", "responses"] as const;
 const REASONING_EFFORTS = ["low", "medium", "high", "xhigh"];
@@ -26,7 +26,7 @@ export type Settings = {
   image: { activeProfile: string; profiles: Record<string, ImageProfile> };
 };
 
-export class SettingsError extends Error {
+class SettingsError extends Error {
   name = "SettingsError";
 }
 

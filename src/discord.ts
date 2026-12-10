@@ -49,6 +49,27 @@ export function postMessage(env: Env, channelId: string, content: string, replyT
   return botRequest(env.DISCORD_BOT_TOKEN, `/channels/${channelId}/messages`, { method: "POST", ...messageBody(payload, files) });
 }
 
+/** Reply with fixed links: embeds stay on, nobody is pinged or notified. */
+export function postLinks(env: Env, channelId: string, content: string, replyTo: string) {
+  const payload = {
+    content,
+    allowed_mentions: { parse: [], replied_user: false },
+    flags: MessageFlags.SUPPRESS_NOTIFICATIONS,
+    message_reference: { message_id: replyTo, fail_if_not_exists: false },
+  };
+  return botRequest(env.DISCORD_BOT_TOKEN, `/channels/${channelId}/messages`, { method: "POST", ...messageBody(payload) });
+}
+
+/** Hide a message's embeds; needs Manage Messages for other users' messages. */
+export const suppressEmbeds = (env: Env, channelId: string, messageId: string) =>
+  botRequest(env.DISCORD_BOT_TOKEN, `/channels/${channelId}/messages/${messageId}`, {
+    method: "PATCH",
+    ...messageBody({ flags: MessageFlags.SUPPRESS_EMBEDS }),
+  });
+
+export const deleteMessage = (env: Env, channelId: string, messageId: string) =>
+  botRequest(env.DISCORD_BOT_TOKEN, `/channels/${channelId}/messages/${messageId}`, { method: "DELETE" });
+
 /** Show "Ragbot is typing…" in a channel; Discord clears it after ~10 s or on the next message. */
 export const sendTyping = (env: Env, channelId: string) =>
   botRequest(env.DISCORD_BOT_TOKEN, `/channels/${channelId}/typing`, { method: "POST" });

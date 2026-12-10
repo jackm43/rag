@@ -69,7 +69,7 @@ export async function discordFetch(url: string, init: RequestInit = {}): Promise
 }
 
 // Names follow Oceanic's Constants (MIT, OceanicJS/Oceanic).
-export const MessageFlags = { SUPPRESS_EMBEDS: 1 << 2 } as const;
+export const MessageFlags = { SUPPRESS_EMBEDS: 1 << 2, SUPPRESS_NOTIFICATIONS: 1 << 12 } as const;
 
 export function botRequest(token: string, path: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);

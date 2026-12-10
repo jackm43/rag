@@ -6,6 +6,7 @@ import type { ToolCall } from "./lib/ai.ts";
 import { displayName, MENTION } from "./lib/discord/messages.ts";
 import { truncate } from "./lib/discord/rest.ts";
 import { loadSettings, type Settings } from "./settings.ts";
+import { isLinkReply } from "./unfurl.ts";
 
 // The model alone picks pictures too eagerly (a greeting, a pun), so only offer the tool when the
 // message itself asks for an image.
@@ -49,7 +50,8 @@ async function resolve(env: Env, message: any, botUserId: string): Promise<Job |
     message = { ...message, referenced_message: referenced };
   }
   // Replies to Ragbot count even when the author switched Discord's reply ping off.
-  const replyingToBot = replyChannel === channelId && referenced?.author.id === botUserId;
+  // Replies to a link reply discuss the link, not Ragbot.
+  const replyingToBot = replyChannel === channelId && referenced?.author.id === botUserId && !isLinkReply(referenced);
   const users = new Set<string>(message.mentions?.map((user: any) => user.id));
   const roles = new Set<string>(message.mention_roles);
   for (const [, marker, id] of truncate(message.content, 4000).matchAll(MENTION)) {
@@ -128,7 +130,7 @@ async function conversation(env: Env, job: Job, historyLimit: number) {
     if (!content) continue;
     if (message.author.id !== job.botUserId) {
       messages.push({ role: "user", content: `${names.get(message.author.id)}: ${content}` });
-    } else if (!/\bjust ragged\./.test(content) && !content.startsWith("Ragboard\n")) {
+    } else if (!/\bjust ragged\./.test(content) && !content.startsWith("Ragboard\n") && !isLinkReply(message)) {
       // Command results are not conversation.
       messages.push({ role: "assistant", content });
     }

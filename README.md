@@ -5,6 +5,8 @@ A Discord bot running as one TypeScript **Cloudflare Worker**, `ragbot-worker`, 
 Commands: `/rag`, `/ragboard`, `/raghammer`, `/ragunban`, `/undorag`, `/bicture`, `/coinflip`.
 Mentions of the bot and replies to it get an AI answer; when someone asks for a picture, the chat
 model calls its `create_picture` tool and the reply carries an image made like `/bicture`'s.
+Twitter/X and Instagram links from user `116163000339136518` (temporarily) get a reply with the link rewritten
+to an embed-fixing proxy (from unfurlbot).
 
 `/undorag` and `/raghammer` require the Mods role (`457695154892177418`). `/ragunban` is limited
 to the administrator user IDs in `src/commands.ts`. `/coinflip` uses a fresh cryptographically
@@ -17,6 +19,7 @@ src/index.ts      Worker entrypoint: Env, fetch (interactions + gateway controls
 src/gateway.ts    DiscordGateway Durable Object: connect, heartbeat, resume, dedupe
 src/commands.ts   slash command definitions and dispatch
 src/chat.ts       mentions and replies: reply-chain context, AI answer, analytics
+src/unfurl.ts     link fixing: proxy table, tracking cleanup, link replies
 src/settings.ts   the typed AI settings document: D1 read and validation
 src/ai.ts         Ragbot's model calls: chat with the picture tool, /bicture images
 src/discord.ts    Ragbot's Discord calls: lookups, pingless replies, interaction responses
@@ -25,7 +28,6 @@ src/lib/          plumbing with no Ragbot logic:
                   interaction webhooks, interaction signature checks
   ai.ts           Chat Completions, Responses and Workers AI request and response shapes
   media.ts        capped media reads and credential-free downloads
-admin/            ragbot-admin: Access-protected admin app (Vite + React, API Worker)
 scripts/          command registration and AI settings initialization
 config/ai/        operator inputs for initializing AI settings in D1
 migrations/       D1 schema
@@ -63,40 +65,38 @@ pnpm run settings:init --local
 op run --env-file=.env -- pnpm run dev
 ```
 
-Wrangler bundles the bot's TypeScript; there is no build, test, type-check or CI step. Only the
-admin app has a build, `vite build`, run by its deploy script. The AI binding
-always runs against Cloudflare, even in local development, so Wrangler needs Cloudflare access
-(the `CLOUDFLARE_API_TOKEN` from `.env`, or `wrangler login`).
+The Worker is configured in `cloudflare.config.ts` and built and deployed with the `cf` CLI,
+which bundles through Wrangler; there is no build, test, type-check or CI step. The AI binding
+always runs against Cloudflare, even in local development, so `cf` needs to be signed in
+(`cf auth login`). `cf` reads `.env` on its own, so `.env` must not set `CLOUDFLARE_API_TOKEN`:
+an unresolved `op://` reference there overrides the login. Local D1 data lives in `.cloudflare/`.
 
 | Command | Purpose |
 | --- | --- |
 | `op run --env-file=.env -- pnpm run dev` | Run the bot locally |
 | `op run --env-file=.env -- pnpm run deploy` | Deploy the bot (`--dry-run` validates packaging) |
-| `op run --env-file=.env -- pnpm run admin:dev` | Run the admin app locally with Vite |
-| `op run --env-file=.env -- pnpm run admin:deploy` | Build and deploy `ragbot-admin` |
-| `op run --env-file=.env -- pnpm run admin:sandbox:init` | Migrate and seed the admin sandbox database |
-| `op run --env-file=.env -- pnpm run d1:migrate:remote` | Apply D1 migrations to production |
+| `pnpm run d1:migrate:remote` | Apply D1 migrations to production |
 | `pnpm run settings:init --local` | Create the local AI settings row if none exists |
-| `op run --env-file=.env -- pnpm run settings:init --remote` | Same, for a new production database |
+| `pnpm run settings:init` | Same, for a new production database |
 | `op run --env-file=.env -- pnpm run register:commands` | Register slash commands in the guild |
 
 Pass script arguments directly after the script name (`pnpm run deploy --dry-run`); the `--` in
-`op run --env-file=.env --` belongs to 1Password. `pnpm run deploy` deploys only the bot from
-the root `wrangler.jsonc`; the admin app deploys only through `pnpm run admin:deploy`.
+`op run --env-file=.env --` belongs to 1Password.
 
 The Worker needs the secrets `DISCORD_PUBLIC_KEY`, `DISCORD_BOT_TOKEN` and
-`GATEWAY_CONTROL_TOKEN` (declared in `wrangler.jsonc`, so a deploy fails if one is missing).
-Locally, `wrangler dev` reads them from the `op run` environment.
+`GATEWAY_CONTROL_TOKEN` (declared in `cloudflare.config.ts`, so a deploy fails if one is missing).
+Locally, `cf dev` reads them from the `op run` environment.
 
 ## Deploying
 
 ```sh
-op run --env-file=.env -- pnpm run d1:migrate:remote
+pnpm run d1:migrate:remote
 op run --env-file=.env -- pnpm run deploy
 ```
 
 Deployments keep the Worker name, domain, D1 database, Durable Object class, singleton name,
-storage keys and migration history. A deploy restarts the gateway object; within a minute its
+storage keys and Durable Object `exports` (SQLite `DiscordGateway`; `DiscordGatewayDO` is the
+deleted tombstone of the old legacy-KV class). A deploy restarts the gateway object; within a minute its
 watchdog alarm reconnects and resumes the stored session, and Discord replays missed events.
 After deploying, smoke-test `/rag`, `/ragboard`, a mention and `/bicture`.
 
@@ -105,58 +105,21 @@ After deploying, smoke-test `/rag`, `/ragboard`, a mention and `/bicture`.
 Models, prompts and generation settings live in one revisioned D1 row, `ai_runtime_settings`,
 as one JSON document with a `chat` object (model, prompt, temperature, history limit, gateway)
 and an `image` object (the active profile and each profile's model, gateway and parameters).
-`parseSettings` in `src/settings.ts` checks every field, for the bot and the admin app alike.
+`parseSettings` in `src/settings.ts` checks every field.
 Every AI request reads the row from the D1 primary, so a saved change applies to the next
 request without a redeploy. A failed read stops the request instead of using stale settings.
 
-`config/ai/` only seeds a new database: `pnpm run settings:init --local` (or `--remote`) writes
+`config/ai/` only seeds a new database: `pnpm run settings:init` (remote, or `--local`) writes
 the row from `settings.json` and `chat-system-prompt.md` and never overwrites an existing one. To check the live row:
 
 ```sh
-op run --env-file=.env -- pnpm exec wrangler d1 execute ragbot --remote --command "SELECT revision FROM ai_runtime_settings"
+cf d1 query 5833b0bb-7806-483e-9015-32e209ce2fb0 --sql "SELECT revision FROM ai_runtime_settings"
 ```
 
-Change settings in the admin app. Chat requests use the provider's default output length.
+Change settings by updating the row's `document` (and `revision`) in D1. Chat requests use the provider's default output length.
 `reasoningEffort` is sent when set in the chat settings; choosing another model clears it.
 AI Gateway logs carry five metadata entries: request kind, Discord user, channel and message
 IDs, and the settings revision.
-
-## Admin app
-
-`ragbot-admin` is a separate Worker on **https://ragbot-admin.jsmunro.me**, built with Vite, React
-and the Cloudflare Vite plugin (`admin/`). Cloudflare Access application **ragbot admin** guards
-the hostname with the reusable **GitHub jsmunro org** policy (sign-in with the
-`GitHub - jsmunro org` identity provider). The Worker also verifies the Access JWT
-(`Cf-Access-Jwt-Assertion`, audience in `admin/wrangler.jsonc`) on every `/api/*` request and
-returns an empty 403 without it. It has no `workers.dev` or preview URLs.
-
-It reaches Cloudflare through bindings rather than tokens:
-
-- `LIVE_DB` is the bot's `ragbot` database, for reading and saving its settings and reading
-  prompt history. Saves are reviewed first and conditional on the loaded revision, so
-  concurrent edits are rejected.
-- `DB` is `ragbot-admin-sandbox`. Simulated commands and mentions write there, so `/rag`,
-  bans and AI interaction records from testing never reach the bot. **Sandbox** settings live
-  there too.
-- `AI` runs the real model calls, tagged `ragbot_env: admin` in AI Gateway.
-
-The model catalog and the AI Gateway billing checks have no binding, so they use the
-`CLOUDFLARE_API_TOKEN` secret, a read-only token with **Workers AI Read** and
-**AI Gateway Read**. Only models billable to Cloudflare credits are offered. Discord
-credentials are never configured: every Discord request is stubbed and captured.
-
-- **Chat** and **/bicture** run the real handlers with the saved settings, or the unsaved
-  draft when there is one. Every other command has its own tab.
-- **Prompt history** searches saved chat and `/bicture` prompts and loads one for replay.
-- **Request details** show the payload, model requests and responses, Discord calls, logs and
-  the sandbox rows each run wrote.
-
-Local development (`op run --env-file=.env -- pnpm run admin:dev`) serves the app with Vite on
-http://localhost:5173 and runs the Worker in workerd with remote D1 bindings. Only
-`CLOUDFLARE_API_TOKEN` is read from the environment. The Access check is skipped only for
-localhost in `vite dev`; production builds drop that branch.
-
-To change who can sign in, edit the Access application or its policy in Zero Trust.
 
 ## Discord behavior
 
@@ -167,6 +130,8 @@ To change who can sign in, edit the Access application or its policy in Zero Tru
   `waitUntil` window. `/rag` bans and writes fail closed on D1 errors.
 - Operator routes require `Authorization: Bearer $GATEWAY_CONTROL_TOKEN`:
   `POST /gateway/start`, `POST /gateway/stop`, `GET /gateway/health`. Denials have empty bodies.
+  Cloudflare Access also guards `/gateway/*` on `ragbot.jsmunro.me`; call them through
+  `cloudflared access login https://ragbot.jsmunro.me` and `cloudflared access curl`.
 - AI replies keep the model's text and formatting, are capped at 1,900 characters, fall back to
   a fixed message when empty, never ping anyone, and suppress link previews.
 - Context follows the explicit reply chain in the same channel, up to `historyLimit` messages
@@ -176,6 +141,22 @@ To change who can sign in, edit the Access application or its policy in Zero Tru
   Each call gets at most four attempts within 25 seconds.
 - Generated media is downloaded without credentials and capped at 25 MiB while streaming.
 - Only guilds in `ALLOWED_GUILD_IDS` are served.
+
+## Link fixing
+
+For now, messages from `UNFURL_USER_ID` (`src/unfurl.ts`) with links to a host in `replacements` get one reply listing each
+link with its hostname swapped to the proxy (`x.com` → `fxtwitter.com`, `instagram.com` →
+`ddinstagram.com`) and common tracking parameters (`utm_*`, `fbclid`, `igshid`, `si`, …)
+removed. A `!` before a link (`!https://…` or `! https://…`) skips it. To add a platform, add a
+row to `replacements`; any proxy that mirrors the original path works.
+
+- Link replies keep their embeds, ping no one and are sent with `SUPPRESS_NOTIFICATIONS`, which
+  is also how Ragbot recognizes them: replying to one does not start an AI answer, and they are
+  left out of AI reply-chain context.
+- With **Manage Messages**, Ragbot hides the original message's broken embeds; without it both
+  previews show. The bot also needs **Embed Links** in the channel.
+- Each reply is remembered under `linkReply:<message id>` in the gateway object for a day.
+  Deleting the source message, or editing every fixable link out of it, deletes the reply.
 
 ## Gateway reliability
 
