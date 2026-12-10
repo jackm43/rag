@@ -1,7 +1,9 @@
 # Working in this repo
 
 Read [README.md](README.md) first. The bot is one TypeScript Cloudflare Worker, `ragbot-worker`,
-with a `DiscordGateway` Durable Object. There are no queues, service bindings or webhook hops.
+with a `DiscordGateway` Durable Object that holds the gateway socket and relays events over
+loopback RPC (`ctx.exports.Handlers`) to the Worker's `Handlers` entrypoint, which runs all
+Ragbot logic. There are no queues, service bindings, public relay routes or webhook hops.
 It deploys with the `cf` CLI from `cloudflare.config.ts`.
 
 ## Ground rules
@@ -32,8 +34,10 @@ It deploys with the `cf` CLI from `cloudflare.config.ts`.
 
 - `src/index.ts`: the default export (`fetch`, `scheduled`), interaction signature
   verification and the gateway control bearer check.
-- `src/gateway.ts`: the `DiscordGateway` Durable Object (lifecycle, dedupe, link reply memory)
-  and the `gateway(env)` stub.
+- `src/gateway.ts`: the `DiscordGateway` Durable Object (lifecycle, dedupe, link reply memory,
+  the cheap event filters and the relay) and the `gateway(env)` stub.
+- `src/handlers.ts`: the `Handlers` `WorkerEntrypoint` that runs relayed gateway events (chat,
+  link replies) and slow commands, one invocation per call.
 - `src/commands.ts`: the `commands` registry, used for both dispatch and registration.
 - `src/chat.ts`: mentions and replies. `src/ai.ts`: model calls.
 - `src/unfurl.ts`: link fixing (proxy `replacements`, tracking cleanup, link replies), ported
@@ -85,7 +89,15 @@ module graph must stay free of `cloudflare:workers` imports and non-erasable Typ
   limit (`GET /gateway/bot`) before every IDENTIFY. Cron, the watchdog and interaction nudges
   never bypass a pending reconnect; the watchdog is armed only while the gateway should run.
   Clear `gatewaySession` when Discord invalidates the session or on stop.
-- Message handling is at most once: claim the `processed_messages` row before handling, and
-  only for messages that may need Ragbot, so ordinary guild traffic writes nothing.
-- Durable Object handler names (`fetch`, `alarm`, `connect`, `webSocket*`) are reserved; do
+- Message handling is at most once: claim the `processed_messages` row before relaying, and
+  only for messages that may need Ragbot, so ordinary guild traffic writes nothing. Never retry
+  a failed relay; the handler may already have posted.
+- The gateway object runs no Ragbot logic beyond cheap synchronous filters and its own storage:
+  handlers go in `Handlers`. Relays run in the background so the socket never waits on them.
+  `Handlers` methods finish their work before returning (no `waitUntil`), since the object's
+  pending call is what keeps a long `/bicture` alive, and log their own errors. Pass handlers
+  the state they need and return what the object must store (the link reply ID), rather than
+  calling back into the object.
+- Durable Object handler names (`fetch`, `alarm`, `connect`, `webSocket*`) and
+  `WorkerEntrypoint` handler names (`fetch`, `scheduled`, `queue`, `tail`, …) are reserved; do
   not reuse them for other methods.

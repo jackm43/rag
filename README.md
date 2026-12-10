@@ -16,7 +16,8 @@ secure random bit for every flip.
 
 ```text
 src/index.ts      Worker entrypoint: Env, fetch (interactions + gateway controls), scheduled
-src/gateway.ts    DiscordGateway Durable Object: lifecycle, dedupe, link reply memory
+src/gateway.ts    DiscordGateway Durable Object: lifecycle, dedupe, link reply memory, relay
+src/handlers.ts   Handlers entrypoint: runs relayed gateway events and slow commands
 src/commands.ts   slash command definitions and dispatch
 src/chat.ts       mentions and replies: reply-chain context, AI answer, analytics
 src/unfurl.ts     link fixing: proxy table, tracking cleanup, link replies
@@ -33,10 +34,11 @@ config/ai/        operator inputs for initializing AI settings in D1
 migrations/       D1 schema
 ```
 
-The entrypoint is a plain module Worker that re-exports its Durable Object:
+The entrypoint is a plain module Worker that re-exports its Durable Object and the `Handlers`
+`WorkerEntrypoint`:
 
 ```ts
-export { DiscordGateway };
+export { DiscordGateway, Handlers };
 
 export default {
   async fetch(request, env, ctx) {
@@ -50,8 +52,29 @@ export default {
 
 The Worker and the gateway call each other directly: `gateway(env)` returns the singleton stub
 (`env.DISCORD_GATEWAY.getByName("discord-gateway-v2")`), and its public methods `start()`,
-`stop()`, `health()`, `ensureConnected()`, `cron()` and `runCommand()` are called over RPC. Gateway messages are handled
-in the Durable Object itself; there are no queues, service bindings or webhook hops.
+`stop()`, `health()`, `ensureConnected()`, `cron()` and `runCommand()` are called over RPC.
+
+The gateway object only holds the socket, the `processed_messages` dedupe and the `link_replies`
+memory. Everything else runs in the Worker: the object filters each event cheaply, claims it,
+and relays it over loopback RPC to the `Handlers` entrypoint (`this.ctx.exports.Handlers`, no
+binding, public route or secret needed). Each relayed call is its own Worker invocation with its
+own CPU limit, so a slow or failing handler never holds up heartbeats or other events.
+
+| Event | Relayed to | Object keeps |
+| --- | --- | --- |
+| `MESSAGE_CREATE` that may address Ragbot | `chat(message, botUserId)` | the claim |
+| `MESSAGE_CREATE` with links to fix | `unfurl(message)`, which returns the reply ID | the claim, the reply ID |
+| `MESSAGE_UPDATE` with no fixable links left, `MESSAGE_DELETE` | `dropLinkReply(channelId, replyId)`, only when a reply is remembered | deletes the row first |
+| a slow slash command (`/bicture`) | `command(interaction)` | nothing |
+
+Relays run in the background and the object keeps each call pending until the handler returns,
+which keeps that invocation alive however long it takes; handlers do their work before returning
+and never use `waitUntil`. Handlers log their own errors. A failed call (an exceeded limit, a
+reset) is logged as `gateway_relay_failed event=… error_type=…` and never retried, because the
+handler may already have posted. Loopback calls run on the same machine as the object, and
+Cloudflare does not document whether they share its isolate, so the 128 MB memory limit may
+still be shared; handlers keep media streamed and capped at 25 MiB. A deploy that resets the
+object cancels relays still in flight, as it cancelled in-object handlers before.
 
 ## Setup
 
@@ -144,8 +167,8 @@ system prompt gets today's UTC date appended.
 - Interaction requests are verified (Ed25519 over timestamp plus raw body, five-minute window)
   before parsing. Commands run inside the interaction request and answer in its response; one
   still running after 2 seconds defers and edits the deferred reply instead. `/bicture` always
-  defers and runs in the `DiscordGateway` object, so it can outlive the request's 30-second
-  `waitUntil` window. `/rag` bans and writes fail closed on D1 errors.
+  defers and is handed to the `DiscordGateway` object, which relays it to `Handlers` and keeps
+  the call open, so it can outlive the request's 30-second `waitUntil` window. `/rag` bans and writes fail closed on D1 errors.
 - Operator routes require `Authorization: Bearer $GATEWAY_CONTROL_TOKEN`:
   `POST /gateway/start`, `POST /gateway/stop`, `GET /gateway/health`. Denials have empty bodies.
   Health returns `state` (`running`, `stopped` or `fatal`), the fatal `reason` and time,
@@ -197,7 +220,7 @@ it. To add a platform, add a row to `replacements`; any proxy that mirrors the o
 - The session (ID, resume URL, sequence, bot user ID) is stored under `gatewaySession`. After a
   restart the object resumes it. The sequence is saved on heartbeat ACKs rather than on every
   event, so replays are expected: a `processed_messages` SQLite row, written before a message is
-  handled, makes handling at most once. Only messages that may need Ragbot (a mention, a reply,
+  relayed, makes handling at most once. Only messages that may need Ragbot (a mention, a reply,
   or a fixable link, from a non-bot in an allowed guild) get a row. The alarm and the cron delete
   rows older than a day.
 - Reconnects back off exponentially from 1 second to 5 minutes with jitter, resetting after
