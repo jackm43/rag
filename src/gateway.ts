@@ -3,8 +3,8 @@
 import { DurableObject } from "cloudflare:workers";
 import type { GatewayMessageCreateDispatchData, GatewayMessageUpdateDispatchData } from "discord-api-types/v10";
 import { errorType } from "./ai.ts";
-import { mayAddress } from "./chat.ts";
-import { guildAllowed } from "./discord.ts";
+import { certainlyAddresses, mayAddress } from "./chat.ts";
+import { guildAllowed, sendTyping } from "./discord.ts";
 import { enqueue, type Job } from "./jobs.ts";
 import { GatewayConnection, Intents, type Session } from "./lib/discord/gateway.ts";
 import { fixLinks, wantsUnfurl } from "./unfurl.ts";
@@ -165,7 +165,13 @@ export class DiscordGateway extends DurableObject<Env> {
   // Most guild messages need nothing, so filter before enqueueing; the consumer claims each job.
   private onMessageCreate(message: GatewayMessageCreateDispatchData) {
     if (message.author.bot || !guildAllowed(this.env, message.guild_id)) return;
-    if (mayAddress(message)) this.enqueue({ kind: "chat", message, botUserId: this.connection.botUserId });
+    const botUserId = this.connection.botUserId;
+    if (mayAddress(message)) {
+      // The queue takes a moment to deliver, so show "Ragbot is typing…" now when the message
+      // certainly addresses the bot; the chat job keeps it up and its reply clears it.
+      if (certainlyAddresses(message, botUserId, this.env.DISCORD_APPLICATION_ID)) this.typing(message.channel_id);
+      this.enqueue({ kind: "chat", message, botUserId });
+    }
     if (wantsUnfurl(message)) this.enqueue({ kind: "unfurl", message });
   }
 
@@ -192,6 +198,15 @@ export class DiscordGateway extends DurableObject<Env> {
   private enqueue(job: Job) {
     this.background(
       enqueue(this.env, job).catch((caught) => console.error(`job_enqueue_failed kind=${job.kind} error_type=${errorType(caught)}`)),
+    );
+  }
+
+  private typing(channelId: string) {
+    this.background(
+      sendTyping(this.env, channelId).then(
+        (response) => response.body?.cancel(),
+        () => console.warn("typing_indicator_failed"),
+      ),
     );
   }
 
