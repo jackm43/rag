@@ -1,7 +1,8 @@
 # ragbot
 
-A Discord bot running as one TypeScript **Cloudflare Worker**, `ragbot-worker`, with one
-`DiscordGateway` Durable Object that holds the Discord gateway WebSocket.
+A Discord bot running as two TypeScript **Cloudflare Workers** from one codebase:
+`ragbot-worker`, with the `DiscordGateway` Durable Object that holds the Discord gateway
+WebSocket, and `ragbot-handlers`, which answers chat and fixes links.
 Commands: `/rag`, `/ragboard`, `/raghammer`, `/ragunban`, `/undorag`, `/bicture`, `/coinflip`.
 Mentions of the bot and replies to it get an AI answer; when someone asks for a picture, the chat
 model calls its `create_picture` tool and the reply carries an image made like `/bicture`'s.
@@ -16,7 +17,9 @@ secure random bit for every flip.
 
 ```text
 src/index.ts      Worker entrypoint: Env, fetch (interactions + gateway controls), scheduled
-src/gateway.ts    DiscordGateway Durable Object: lifecycle, dedupe, link reply memory
+src/gateway.ts    DiscordGateway Durable Object: lifecycle, event filters, link reply memory
+src/handlers.ts   ragbot-handlers: chat answers and link replies, called over a service binding
+src/jobs.ts       the jobs queue: link reply deletes and slow commands, at-most-once claims
 src/commands.ts   slash command definitions and dispatch
 src/chat.ts       mentions and replies: reply-chain context, AI answer, analytics
 src/unfurl.ts     link fixing: proxy table, tracking cleanup, link replies
@@ -33,7 +36,8 @@ config/ai/        operator inputs for initializing AI settings in D1
 migrations/       D1 schema
 ```
 
-The entrypoint is a plain module Worker that re-exports its Durable Object:
+The entrypoint is a plain module Worker that re-exports its Durable Object and consumes its
+own queue:
 
 ```ts
 export { DiscordGateway };
@@ -42,16 +46,60 @@ export default {
   async fetch(request, env, ctx) {
     // POST /interactions, plus the bearer-protected /gateway/{start,stop,health}
   },
+  queue: consume, // the ragbot-jobs queue: link reply deletes and slow commands
   async scheduled(controller, env) {
     await gateway(env).cron(); // every minute
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<Env, Job>;
 ```
 
-The Worker and the gateway call each other directly: `gateway(env)` returns the singleton stub
-(`env.DISCORD_GATEWAY.getByName("discord-gateway-v2")`), and its public methods `start()`,
-`stop()`, `health()`, `ensureConnected()`, `cron()` and `runCommand()` are called over RPC. Gateway messages are handled
-in the Durable Object itself; there are no queues, service bindings or webhook hops.
+`gateway(env)` returns the singleton stub (`env.DISCORD_GATEWAY.getByName("discord-gateway-v2")`);
+its public methods `start()`, `stop()`, `health()`, `ensureConnected()` and `cron()` are called
+over RPC.
+
+### Where work runs
+
+The gateway object only holds the socket, the `processed_messages` claims and the `link_replies`
+memory. It filters each event with cheap synchronous checks, claims the ones that may need
+Ragbot, and hands them on; it runs no Ragbot logic itself.
+
+| Work | Runs in | Reached by | Why |
+| --- | --- | --- | --- |
+| chat answers | `ragbot-handlers`, `chat()` | service binding `env.HANDLERS` from the gateway object | latency: milliseconds, where the queue took 2–5 s |
+| link replies | `ragbot-handlers`, `unfurl()`, which returns the reply ID for the object to store | same | same |
+| link reply deletes | the `ragbot-jobs` queue consumer (`drop_link_reply`) | `env.JOBS.send` from the gateway object | not latency-sensitive |
+| slow commands (`/bicture`) | the queue consumer (`command`) | `env.JOBS.send` from the interaction request, after deferring | outlives the request's 30 s `waitUntil` |
+
+**ragbot-handlers** is a second Worker (`src/handlers.ts`, the `handlers` mode of
+`cloudflare.config.ts`) with only the bot token, D1, AI and the application ID; it has no routes.
+It runs in its own isolate with its own limits, so a crashing, slow or memory-hungry handler
+cannot take the socket down. The gateway object calls it in the background, so dispatch and
+heartbeats never wait, and keeps the call pending until the handler finishes. The object
+claims each message in its SQLite `processed_messages` table before calling, so a replay after
+a resume is dropped. Handlers log their own errors; a failed call (an exceeded limit, a reset)
+is logged as `handler_call_failed kind=… error_type=…` and never retried, because the handler
+may already have posted. A call is cancelled when its caller's context ends, so a deploy that
+resets the gateway object loses a reply that is mid-generation.
+
+**The jobs queue** (`src/jobs.ts`) is consumed by `ragbot-worker` itself, one job per
+invocation (batch size 1, no batch wait), with up to 15 minutes of wall time; deploys and
+gateway resets do not cancel jobs. Failure policy, which keeps handling at most once:
+
+- A failed `send` is logged (`job_enqueue_failed kind=… error_type=…`) and never retried: it
+  may still have been delivered. A slow command whose send fails edits its deferred reply to
+  say so.
+- The consumer acks each message before its job runs. Queues never redelivers an acked message,
+  even if the invocation then throws or exceeds a limit, so a job that may have posted is never
+  retried. Only a message whose invocation died before the ack, which never started, is
+  retried (Queues' default retries).
+- Delivery is at least once, so each job first claims a key in the D1 `job_claims` table
+  (`drop_link_reply:<reply id>`, `command:<interaction id>`). A taken key drops the job; a
+  failed claim drops it too (a slow command then says so). The hourly cron deletes claims
+  older than a day.
+- A job that throws is logged as `job_failed kind=… error_type=…`.
+
+Discord rate-limit state (`src/lib/discord/rest.ts`) is per isolate, and handlers and consumers
+may run in several isolates; every request still waits out any 429 Discord returns.
 
 ## Setup
 
@@ -92,8 +140,8 @@ an unresolved `op://` reference there overrides the login. Local D1 data lives i
 Pass script arguments directly after the script name (`pnpm run deploy --dry-run`); the `--` in
 `op run --env-file=.env --` belongs to 1Password.
 
-The Worker needs the secrets `DISCORD_PUBLIC_KEY`, `DISCORD_BOT_TOKEN` and
-`GATEWAY_CONTROL_TOKEN` (declared in `cloudflare.config.ts`, so a deploy fails if one is missing).
+`ragbot-worker` needs the secrets `DISCORD_PUBLIC_KEY`, `DISCORD_BOT_TOKEN` and
+`GATEWAY_CONTROL_TOKEN`, and `ragbot-handlers` needs `DISCORD_BOT_TOKEN` (declared in `cloudflare.config.ts`, so a deploy fails if one is missing).
 Locally, `cf dev` reads them from the `op run` environment.
 
 ## Deploying
@@ -102,6 +150,15 @@ Locally, `cf dev` reads them from the `op run` environment.
 pnpm run d1:migrate:remote
 op run --env-file=.env -- pnpm run deploy
 ```
+
+`pnpm run deploy` (`scripts/deploy.mjs`) deploys `ragbot-handlers` (`cf deploy --mode handlers`)
+and then `ragbot-worker`, which binds to it; arguments such as `--dry-run` go to both. To
+deploy only the handler Worker, run `op run --env-file=.env -- pnpm exec cf deploy --mode
+handlers`. Locally, `pnpm exec cf dev --mode handlers -- --port 8798` runs the handler Worker,
+and `pnpm run dev` in another terminal connects to it.
+
+The `ragbot-jobs` queue must exist before the first deploy that uses it; create it once with
+`pnpm exec cf queues create --queue-name ragbot-jobs`.
 
 Deployments keep the Worker name, domain, D1 database, Durable Object class, singleton name,
 storage keys and Durable Object `exports` (SQLite `DiscordGateway`; `DiscordGatewayDO` is the
@@ -142,10 +199,12 @@ system prompt gets today's UTC date appended.
 ## Discord behavior
 
 - Interaction requests are verified (Ed25519 over timestamp plus raw body, five-minute window)
-  before parsing. Commands run inside the interaction request and answer in its response; one
-  still running after 2 seconds defers and edits the deferred reply instead. `/bicture` always
-  defers and runs in the `DiscordGateway` object, so it can outlive the request's 30-second
-  `waitUntil` window. `/rag` bans and writes fail closed on D1 errors.
+  before parsing; bodies over 1 MiB are refused with 413 while streaming, before they are
+  buffered or hashed. Commands run inside the interaction request and answer in its response; one
+  still running after 2 seconds defers and edits the deferred reply instead. Edits of the response
+  (a later reply, or one with files) wait until a second after it, so Discord has it first. `/bicture` always
+  defers and runs as a queue job, so it can outlive the request's 30-second `waitUntil` window.
+  `/rag` bans and writes fail closed on D1 errors.
 - Operator routes require `Authorization: Bearer $GATEWAY_CONTROL_TOKEN`:
   `POST /gateway/start`, `POST /gateway/stop`, `GET /gateway/health`. Denials have empty bodies.
   Health returns `state` (`running`, `stopped` or `fatal`), the fatal `reason` and time,
@@ -158,6 +217,9 @@ system prompt gets today's UTC date appended.
 - AI replies keep the model's text and formatting, are capped at 1,900 characters, fall back to
   a fixed message when empty, never ping anyone, and suppress link previews. When the answer
   fails before the reply is posted, a short failure message is posted instead.
+- The gateway object shows "Ragbot is typing…" as soon as a message certainly addresses the bot
+  (a mention of its user or application, or a reply to one of its messages); the chat handler
+  keeps the indicator up until it replies.
 - Mentions of the bot, its application or one of its roles are stripped from the prompt.
 - Context follows the explicit reply chain in the same channel, up to `historyLimit` messages
   (at most 12); unrelated channel messages are never fetched. Pingless replies to the bot count.
@@ -197,9 +259,9 @@ it. To add a platform, add a row to `replacements`; any proxy that mirrors the o
 - The session (ID, resume URL, sequence, bot user ID) is stored under `gatewaySession`. After a
   restart the object resumes it. The sequence is saved on heartbeat ACKs rather than on every
   event, so replays are expected: a `processed_messages` SQLite row, written before a message is
-  handled, makes handling at most once. Only messages that may need Ragbot (a mention, a reply,
-  or a fixable link, from a non-bot in an allowed guild) get a row. The alarm and the cron delete
-  rows older than a day.
+  handed on, makes handling at most once. Only messages that may need Ragbot (a mention, a reply,
+  or a fixable link, from a non-bot in an allowed guild) get a row, so ordinary guild traffic
+  writes nothing. The alarm and the cron delete rows and link replies older than a day.
 - Reconnects back off exponentially from 1 second to 5 minutes with jitter, resetting after
   READY or RESUMED. Invalid sessions wait 1–5 seconds; close codes 4003, 4007 and 4009 start a
   new session.

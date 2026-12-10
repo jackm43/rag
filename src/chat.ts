@@ -35,6 +35,22 @@ type Job = {
 export const mayAddress = (message: GatewayMessageCreateDispatchData) =>
   Boolean(message.message_reference || message.mentions.length || message.mention_roles.length || message.content.includes("<@"));
 
+/**
+ * A synchronous check that this message certainly addresses Ragbot: it mentions the bot's user or
+ * application, or replies to one of its messages in the same channel, and has text left once the
+ * mentions are gone. Role mentions need a lookup, so `handleMessage` alone decides those.
+ */
+export function certainlyAddresses(message: GatewayMessageCreateDispatchData, botUserId: string | null, applicationId: string) {
+  if (!botUserId || !message.content.replace(MENTION, " ").trim()) return false;
+  const self = [botUserId, applicationId];
+  const mentioned =
+    message.mentions.some((user) => self.includes(user.id)) ||
+    [...message.content.matchAll(MENTION)].some(([, marker, id]) => marker !== "&" && self.includes(id));
+  const referenced = message.referenced_message;
+  const sameChannel = (message.message_reference?.channel_id ?? message.channel_id) === message.channel_id;
+  return mentioned || (sameChannel && referenced?.author.id === botUserId && !isLinkReply(referenced));
+}
+
 /** Handle a gateway MESSAGE_CREATE; only mentions of the bot and replies to it are answered. */
 export async function handleMessage(env: Env, message: GatewayMessageCreateDispatchData, botUserId: string | null) {
   if (!botUserId || !message.content.replace(MENTION, " ").trim()) return;

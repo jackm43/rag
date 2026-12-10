@@ -1,15 +1,15 @@
-// One Durable Object holds Ragbot's Discord gateway session and answers its messages in-process.
+// One Durable Object holds Ragbot's Discord gateway session. It filters events cheaply, claims
+// the ones that may need Ragbot, and hands them on: chat and link replies to ragbot-handlers over
+// a service binding (fast), link reply deletes to the jobs queue. It runs no Ragbot logic itself.
 import { DurableObject } from "cloudflare:workers";
-import type {
-  GatewayMessageCreateDispatchData,
-  GatewayMessageDeleteDispatchData,
-  GatewayMessageUpdateDispatchData,
-} from "discord-api-types/v10";
-import { handleMessage, mayAddress } from "./chat.ts";
-import { dispatch } from "./commands.ts";
-import { guildAllowed } from "./discord.ts";
+import type { GatewayMessageCreateDispatchData, GatewayMessageUpdateDispatchData } from "discord-api-types/v10";
+import { errorType } from "./ai.ts";
+import { certainlyAddresses, mayAddress } from "./chat.ts";
+import { guildAllowed, sendTyping } from "./discord.ts";
+import type Handlers from "./handlers.ts";
+import { enqueue, type Job } from "./jobs.ts";
 import { GatewayConnection, Intents, type Session } from "./lib/discord/gateway.ts";
-import { dropLinkReply, fixLinks, unfurl, wantsUnfurl } from "./unfurl.ts";
+import { fixLinks, wantsUnfurl } from "./unfurl.ts";
 
 const WATCHDOG_MS = 60_000;
 const MARKER_TTL_MS = 86_400_000;
@@ -45,8 +45,8 @@ export class DiscordGateway extends DurableObject<Env> {
       },
       dispatch: (type, data) => {
         if (type === "MESSAGE_CREATE") this.onMessageCreate(data);
-        else if (type === "MESSAGE_UPDATE") this.background(this.onMessageUpdate(data));
-        else if (type === "MESSAGE_DELETE") this.background(this.onMessageDelete(data));
+        else if (type === "MESSAGE_UPDATE") this.onMessageUpdate(data);
+        else if (type === "MESSAGE_DELETE") this.dropLinkReply(data.id);
       },
       fatal: async (reason) => {
         await ctx.storage.put<Fatal>("gatewayFatal", { at: Date.now(), reason });
@@ -126,14 +126,6 @@ export class DiscordGateway extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Run a deferred slash command here: pending work keeps a Durable Object alive for up to
-   * 15 minutes, while the interaction request's waitUntil ends 30 s after its response.
-   */
-  async runCommand(interaction: Parameters<typeof dispatch>[1]) {
-    this.ctx.waitUntil(dispatch(this.env, interaction));
-  }
-
   private async stopped() {
     return (await this.ctx.storage.get("gatewayStopped")) === true;
   }
@@ -166,22 +158,27 @@ export class DiscordGateway extends DurableObject<Env> {
   private onMessageCreate(message: GatewayMessageCreateDispatchData) {
     // Most guild messages need nothing, so filter before writing a marker.
     if (message.author.bot || !guildAllowed(this.env, message.guild_id)) return;
-    if (!mayAddress(message) && !wantsUnfurl(message)) return;
-    // At most once: the marker is written before handling, so a replay after a resume or a
-    // duplicate delivery is dropped, and a crash mid-reply loses that reply rather than sending
-    // it twice. SQL runs synchronously, so concurrent deliveries cannot both claim the message.
+    const chat = mayAddress(message);
+    const links = wantsUnfurl(message);
+    if (!chat && !links) return;
+    // At most once: the marker is written before the handler is called, so a replay after a
+    // resume or a duplicate delivery is dropped, and a failed call loses that reply rather than
+    // sending it twice. SQL runs synchronously, so concurrent deliveries cannot both claim it.
     const claimed = this.sql
       .exec("INSERT INTO processed_messages (id, at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING RETURNING id", message.id, Date.now())
       .toArray().length;
     if (!claimed) return;
-    this.background(Promise.all([handleMessage(this.env, message, this.connection.botUserId), this.unfurl(message)]));
-  }
-
-  // Link replies are remembered for a day so an edit or delete of the source can remove them.
-  private async unfurl(message: GatewayMessageCreateDispatchData) {
-    try {
-      const replyId = await unfurl(this.env, message);
-      if (replyId) {
+    const botUserId = this.connection.botUserId;
+    if (chat) {
+      // Show "Ragbot is typing…" at once when the message certainly addresses the bot; the
+      // handler keeps it up and its reply clears it.
+      if (certainlyAddresses(message, botUserId, this.env.DISCORD_APPLICATION_ID)) this.typing(message.channel_id);
+      this.call("chat", (handlers) => handlers.chat(message, botUserId));
+    }
+    // Link replies are remembered for a day so an edit or delete of the source can remove them.
+    if (links) {
+      this.call("unfurl", (handlers) => handlers.unfurl(message), (replyId) => {
+        if (!replyId) return;
         this.sql.exec(
           "INSERT OR REPLACE INTO link_replies (message_id, channel_id, reply_id, at) VALUES (?, ?, ?, ?)",
           message.id,
@@ -189,30 +186,64 @@ export class DiscordGateway extends DurableObject<Env> {
           replyId,
           Date.now(),
         );
-      }
-    } catch {
-      console.error("unfurl_failed");
+      });
     }
   }
 
   // Editing every fixable link out of a message removes its link reply.
-  private async onMessageUpdate(message: GatewayMessageUpdateDispatchData) {
+  private onMessageUpdate(message: GatewayMessageUpdateDispatchData) {
     if (typeof message.content !== "string" || fixLinks(message.content).length) return;
-    await this.dropLinkReply(message.id);
+    this.dropLinkReply(message.id);
   }
 
-  private onMessageDelete(message: GatewayMessageDeleteDispatchData) {
-    return this.dropLinkReply(message.id);
-  }
-
-  private async dropLinkReply(messageId: string) {
+  private dropLinkReply(messageId: string) {
     const [reply] = this.sql
       .exec<{ channel_id: string; reply_id: string }>(
         "DELETE FROM link_replies WHERE message_id = ? RETURNING channel_id, reply_id",
         messageId,
       )
       .toArray();
-    if (reply) await dropLinkReply(this.env, reply.channel_id, reply.reply_id);
+    if (reply) this.enqueue({ kind: "drop_link_reply", channelId: reply.channel_id, replyId: reply.reply_id });
+  }
+
+  /**
+   * Call ragbot-handlers over the service binding in the background, so the socket, heartbeats
+   * and other events never wait on a handler; the pending call keeps the handler's invocation
+   * alive however long it runs. Handlers log their own errors, so a failure here means the call
+   * itself failed (an exceeded limit, a reset). It is never retried: the handler may already
+   * have posted. A deploy that resets this object cancels calls in flight.
+   */
+  private call<T>(kind: string, run: (handlers: Service<Handlers>) => Promise<T>, then?: (result: T) => void) {
+    const task = async () => {
+      let result: T;
+      try {
+        result = await run(this.env.HANDLERS as unknown as Service<Handlers>);
+      } catch (caught) {
+        console.error(`handler_call_failed kind=${kind} error_type=${errorType(caught)}`);
+        return;
+      }
+      then?.(result);
+    };
+    this.background(task());
+  }
+
+  /**
+   * Enqueue in the background, so the socket, heartbeats and other events never wait. A failed
+   * send is logged and dropped, never retried: it may still have been delivered.
+   */
+  private enqueue(job: Job) {
+    this.background(
+      enqueue(this.env, job).catch((caught) => console.error(`job_enqueue_failed kind=${job.kind} error_type=${errorType(caught)}`)),
+    );
+  }
+
+  private typing(channelId: string) {
+    this.background(
+      sendTyping(this.env, channelId).then(
+        (response) => response.body?.cancel(),
+        () => console.warn("typing_indicator_failed"),
+      ),
+    );
   }
 
   private background(task: Promise<unknown>) {

@@ -29,7 +29,7 @@ type Command = {
   admin?: boolean; // limited to ADMIN_IDS
   role?: string; // guild role required to run it
   permissions?: string; // default_member_permissions: who sees the command in Discord
-  slow?: boolean; // runs in the Durable Object instead of inside the interaction request
+  slow?: boolean; // always defers and runs from the jobs queue, outliving the interaction request
   run(ctx: Context): Promise<unknown>;
 };
 
@@ -223,7 +223,7 @@ function context(env: Env, interaction: Interaction, send: Send) {
 
 const find = (name: string) => (Object.hasOwn(commands, name) ? commands[name] : undefined);
 
-/** Slow commands run in the Durable Object; the rest run inside the interaction request. */
+/** Slow commands run from the jobs queue; the rest run inside the interaction request. */
 export const isSlow = (interaction: Interaction) => find(interaction.data.name)?.slow === true;
 
 /**
