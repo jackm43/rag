@@ -199,8 +199,10 @@ system prompt gets today's UTC date appended.
 ## Discord behavior
 
 - Interaction requests are verified (Ed25519 over timestamp plus raw body, five-minute window)
-  before parsing. Commands run inside the interaction request and answer in its response; one
-  still running after 2 seconds defers and edits the deferred reply instead. `/bicture` always
+  before parsing; bodies over 1 MiB are refused with 413 while streaming, before they are
+  buffered or hashed. Commands run inside the interaction request and answer in its response; one
+  still running after 2 seconds defers and edits the deferred reply instead. Edits of the response
+  (a later reply, or one with files) wait until a second after it, so Discord has it first. `/bicture` always
   defers and runs as a queue job, so it can outlive the request's 30-second `waitUntil` window.
   `/rag` bans and writes fail closed on D1 errors.
 - Operator routes require `Authorization: Bearer $GATEWAY_CONTROL_TOKEN`:

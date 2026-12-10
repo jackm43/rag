@@ -9,12 +9,18 @@ export const InteractionResponseTypes = {
   DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE: 5,
 } as const satisfies Record<string, InteractionResponseType>;
 
+// Real interactions are a few KB. This route is public, so anything far larger is refused while
+// streaming, before it is buffered or hashed.
+const MAX_BODY_BYTES = 1024 * 1024;
+
 /**
- * Read a signed interaction request. Returns 401 for a bad or stale signature (checked before
- * anything is parsed), 400 for an unparseable body, or the parsed interaction.
+ * Read a signed interaction request. Returns 413 for a body over MAX_BODY_BYTES, 401 for a bad
+ * or stale signature (checked before anything is parsed), 400 for an unparseable body, or the
+ * parsed interaction.
  */
-export async function readInteraction(request: Request, publicKey: string): Promise<APIInteraction | 400 | 401> {
-  const body = await request.arrayBuffer();
+export async function readInteraction(request: Request, publicKey: string): Promise<APIInteraction | 400 | 401 | 413> {
+  const body = await readCapped(request);
+  if (!body) return 413;
   if (!(await verified(request.headers, body, publicKey))) return 401;
   try {
     return JSON.parse(new TextDecoder().decode(body));
@@ -23,7 +29,31 @@ export async function readInteraction(request: Request, publicKey: string): Prom
   }
 }
 
-async function verified(headers: Headers, body: ArrayBuffer, publicKey: string) {
+async function readCapped(request: Request) {
+  if (Number(request.headers.get("content-length")) > MAX_BODY_BYTES) return null;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = request.body?.getReader();
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
+
+async function verified(headers: Headers, body: Uint8Array, publicKey: string) {
   const signature = headers.get("x-signature-ed25519");
   const timestamp = headers.get("x-signature-timestamp");
   if (!publicKey || !signature || !timestamp || !/^\d+$/.test(timestamp)) return false;
