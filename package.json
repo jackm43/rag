@@ -3,21 +3,30 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@8.15.9",
+  "packageManager": "pnpm@10.34.10",
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
     "dev": "cf dev",
     "deploy": "cf deploy",
+    "typecheck": "cf workers types --quiet && tsc --noEmit",
     "register:commands": "node scripts/register-commands.mjs",
-    "settings:init": "cf d1 raw 5833b0bb-7806-483e-9015-32e209ce2fb0 --sql \"$(node scripts/settings-sql.mjs)\"",
-    "d1:migrate:local": "cf d1 migrations apply 5833b0bb-7806-483e-9015-32e209ce2fb0 --local",
-    "d1:migrate:remote": "cf d1 migrations apply 5833b0bb-7806-483e-9015-32e209ce2fb0"
+    "settings:init": "node scripts/d1.mjs settings:init",
+    "d1:migrate:local": "node scripts/d1.mjs migrate --local",
+    "d1:migrate:remote": "node scripts/d1.mjs migrate",
+    "d1": "node scripts/d1.mjs"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261005.1",
     "cf": "^1.1.0",
+    "discord-api-types": "^0.38.62",
+    "typescript": "^7.0.2",
     "wrangler": "^4.173.1"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "workerd"
+    ]
   }
 }
