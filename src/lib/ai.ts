@@ -27,6 +27,8 @@ export function chatRequest(
 
 export function chatResponse(payload: any, requestedModel: string) {
   const usage = isObject(payload?.usage) ? payload.usage : {};
+  const input = usage.prompt_tokens_details ?? usage.input_tokens_details;
+  const output = usage.completion_tokens_details ?? usage.output_tokens_details;
   const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
   return {
     content: text(payload),
@@ -36,6 +38,8 @@ export function chatResponse(payload: any, requestedModel: string) {
       prompt: count(usage.prompt_tokens ?? usage.input_tokens),
       completion: count(usage.completion_tokens ?? usage.output_tokens),
       total: count(usage.total_tokens),
+      reasoning: count(output?.reasoning_tokens),
+      cached: count(input?.cached_tokens),
     },
   };
 }
