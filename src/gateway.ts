@@ -67,7 +67,6 @@ export class DiscordGateway extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS link_replies_at ON link_replies (at);
     `);
-    await this.migrateLegacyKeys();
     const session = await this.ctx.storage.get<Session>("gatewaySession");
     if (session) this.connection.restore(session);
     if (await this.shouldRun()) {
@@ -75,29 +74,6 @@ export class DiscordGateway extends DurableObject<Env> {
       await this.watchdog();
       this.background(this.connection.connect());
     }
-  }
-
-  // Older versions kept an on/off flag and per-message keys in KV storage. Once moved, this
-  // finds nothing; delete it after it has run in production.
-  private async migrateLegacyKeys() {
-    await this.ctx.storage.delete("gatewayEnabled");
-    const markers = await this.ctx.storage.list<number>({ prefix: "processed:" });
-    const replies = await this.ctx.storage.list<{ channelId: string; replyId: string; at: number }>({ prefix: "linkReply:" });
-    for (const [key, at] of markers) {
-      this.sql.exec("INSERT OR IGNORE INTO processed_messages (id, at) VALUES (?, ?)", key.slice("processed:".length), at);
-    }
-    for (const [key, reply] of replies) {
-      this.sql.exec(
-        "INSERT OR IGNORE INTO link_replies (message_id, channel_id, reply_id, at) VALUES (?, ?, ?, ?)",
-        key.slice("linkReply:".length),
-        reply.channelId,
-        reply.replyId,
-        reply.at,
-      );
-    }
-    const keys = [...markers.keys(), ...replies.keys()];
-    // storage.delete accepts at most 128 keys per call.
-    for (let i = 0; i < keys.length; i += 128) await this.ctx.storage.delete(keys.slice(i, i + 128));
   }
 
   async health() {
