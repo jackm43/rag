@@ -14,6 +14,12 @@ import { unfurl } from "./unfurl.ts";
  * call itself failed.
  */
 export default class Handlers extends WorkerEntrypoint<Env> {
+  // Cloudflare rejects a Worker with no event handler. This one has no routes or workers.dev
+  // URL, so nothing reaches it except the service binding.
+  async fetch() {
+    return new Response(null, { status: 404 });
+  }
+
   /** A claimed MESSAGE_CREATE that may address Ragbot. */
   async chat(message: GatewayMessageCreateDispatchData, botUserId: string | null) {
     try {
