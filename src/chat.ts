@@ -1,6 +1,6 @@
 // Mentions of Ragbot and replies to it: explicit reply context in, one AI reply out.
 import type { APIMessage, GatewayMessageCreateDispatchData, MessageType } from "discord-api-types/v10";
-import { chat, generateImage, PICTURE_TOOL, recordPicture, type Attribution } from "./ai.ts";
+import { chat, errorType, generateImage, PICTURE_TOOL, recordInteraction, type Attribution, type AiRecord } from "./ai.ts";
 import { botRoles, getMessage, postReply, sendTyping } from "./discord.ts";
 import type { ToolCall } from "./lib/ai.ts";
 import { displayName, MENTION, MessageFlags, truncate } from "./lib/discord/messages.ts";
@@ -9,7 +9,10 @@ import { isLinkReply } from "./unfurl.ts";
 
 // The model alone picks pictures too eagerly (a greeting, a pun), so only offer the tool when the
 // message itself asks for an image.
-const PICTURE_REQUEST = /\b(?:draw|drawing|sketch|paint|picture|pic|pics|image|images|photo|photos|illustrat\w*|render|bicture)\b/i;
+const PICTURE_REQUEST =
+  /\b(?:draw|drawing|sketch|paint|picture|pic|pics|image|images|photo|photos|selfie|portrait|meme|wallpaper|illustrat\w*|render|generate|bicture|show me)\b/i;
+// Said when the answer fails before anything was posted, so a mention never goes unanswered.
+const FAILURE_REPLY = "couldn't come up with anything. try again in a sec.";
 // Slash command responses; discord-api-types is type-only, so the value is mirrored here.
 const CHAT_INPUT_COMMAND = 20 satisfies MessageType;
 
@@ -18,6 +21,8 @@ type Job = {
   attribution: Attribution;
   prompt: string;
   botUserId: string;
+  // The bot's user and application IDs and any of its roles the message mentions; dropped from text.
+  self: Set<string>;
   replyId?: string;
   replyChannel: string;
   source: Message;
@@ -65,12 +70,17 @@ async function resolve(env: Env, message: GatewayMessageCreateDispatchData, botU
   for (const [, marker, id] of truncate(message.content, 4000).matchAll(MENTION)) {
     (marker === "&" ? roles : users).add(id);
   }
+  const self = new Set([botUserId, env.DISCORD_APPLICATION_ID]);
   let mentioned = users.has(botUserId) || users.has(env.DISCORD_APPLICATION_ID);
-  if (!replyingToBot && !mentioned && roles.size && message.guild_id) {
-    mentioned = (await botRoles(env, message.guild_id, botUserId)).some((role) => roles.has(role));
+  if (roles.size && message.guild_id) {
+    for (const role of await botRoles(env, message.guild_id, botUserId)) {
+      if (!roles.has(role)) continue;
+      self.add(role);
+      mentioned = true;
+    }
   }
   if (!replyingToBot && !mentioned) return null;
-  const prompt = messageText(message, botUserId);
+  const prompt = messageText(message, self);
   if (!prompt) return null;
   return {
     attribution: {
@@ -82,6 +92,7 @@ async function resolve(env: Env, message: GatewayMessageCreateDispatchData, botU
     },
     prompt,
     botUserId,
+    self,
     replyId,
     replyChannel,
     source: message,
@@ -89,11 +100,11 @@ async function resolve(env: Env, message: GatewayMessageCreateDispatchData, botU
 }
 
 // Speaker names replace mentions; attachment labels name files without claiming their contents.
-function messageText(message: Message, botUserId: string) {
+function messageText(message: Message, self: Set<string>) {
   const names = new Map(message.mentions.map((user) => [user.id, displayName(user)]));
   const text = message.content
     .replace(MENTION, (_: string, marker: string, id: string) =>
-      id === botUserId ? "" : (names.get(id) ?? (marker === "&" ? "[role]" : "[user]")),
+      self.has(id) ? "" : (names.get(id) ?? (marker === "&" ? "[role]" : "[user]")),
     )
     .trim();
   const attachments = message.attachments.slice(0, 5).map((file) => `[attachment: ${file.filename}; contents not provided]`);
@@ -138,7 +149,7 @@ async function conversation(env: Env, job: Job, historyLimit: number) {
   names.set(attribution.userId, attribution.username);
   const messages = [];
   for (const message of ordered) {
-    const content = messageText(message, job.botUserId);
+    const content = messageText(message, job.self);
     if (!content) continue;
     if (message.author.id !== job.botUserId) {
       messages.push({ role: "user", content: `${names.get(message.author.id)}: ${content}` });
@@ -157,18 +168,18 @@ async function createPicture(env: Env, settings: Settings, calls: ToolCall[], at
   if (!prompt) return null;
   // Recorded apart from /bicture (`kind = 'bicture'`) and from the text reply (`channel_reply`).
   const source = { ...attribution, kind: "chat_picture" };
-  const startedAt = Date.now();
-  let model = "unknown";
+  const row: AiRecord = { source, prompt, model: "unknown", startedAt: Date.now(), error: null, revision: settings.revision };
   try {
     const image = await generateImage(env, settings, prompt, source);
-    model = image.model;
-    await recordPicture(env, source, prompt, model, startedAt, null);
+    row.model = image.model;
+    row.aiMs = image.ms;
     return { caption: "", files: [image.file] };
   } catch (caught) {
-    const error = caught instanceof Error ? caught.name : "Error";
-    console.error(`picture_tool_failed error_type=${error}`);
-    await recordPicture(env, source, prompt, model, startedAt, error);
+    row.error = errorType(caught);
+    console.error(`picture_tool_failed error_type=${row.error}`);
     return { caption: "Could not generate that image. Try a different prompt.", files: [] };
+  } finally {
+    await recordInteraction(env, row);
   }
 }
 
@@ -184,69 +195,60 @@ function keepTyping(env: Env, channelId: string) {
   return () => clearInterval(timer);
 }
 
+// The date grounds "today" and recency questions; it goes last so the prompt prefix stays cacheable.
+const systemPrompt = (settings: Settings) =>
+  `${settings.chat.prompt.trim()}\n\nToday is ${new Date().toISOString().slice(0, 10)} (UTC).`;
+
 async function answer(env: Env, job: Job, startedAt: number) {
   const { attribution } = job;
-  let model = "unknown";
-  let status = "ok";
-  let error: string | null = null;
-  let responseText: string | null = null;
-  let aiDuration: number | null = null;
-  let usage: Record<string, number | null> = {};
+  const row: AiRecord = { source: attribution, prompt: job.prompt, model: "unknown", startedAt, error: null };
+  // Set right before the reply POST, which is never repeated: an ambiguous failure could double-post.
+  let posting = false;
   const stopTyping = keepTyping(env, attribution.channelId);
   try {
     const settings = await loadSettings(env.DB);
+    row.revision = settings.revision;
     const messages = await conversation(env, job, settings.chat.historyLimit);
-    const system = { role: "system", content: settings.chat.prompt.trim() };
+    const system = { role: "system", content: systemPrompt(settings) };
     const tools = PICTURE_REQUEST.test(job.prompt) ? [PICTURE_TOOL] : [];
     const aiStart = Date.now();
     const result = await chat(env, settings, [system, ...messages], attribution, tools);
     // The chat model's time only; a picture is recorded with its own duration.
-    aiDuration = Date.now() - aiStart;
-    ({ model, usage } = result);
+    row.aiMs = Date.now() - aiStart;
+    row.model = result.model;
+    row.usage = result.usage;
     const picture = await createPicture(env, settings, result.toolCalls, attribution);
     // Keep the model's text and formatting; only enforce the length limit and an empty fallback.
     // A failed picture says so instead of the model's text, which may promise an image.
-    if (picture && !picture.files.length) responseText = picture.caption;
-    else if (result.content.trim()) responseText = truncate(result.content, 1900);
+    if (picture && !picture.files.length) row.response = picture.caption;
+    else if (result.content.trim()) row.response = truncate(result.content, 1900);
     // The picture prompt is the model's working text, so a picture with no reply text posts alone.
-    else responseText = picture ? "" : "I could not generate a response.";
+    else row.response = picture ? "" : "I could not generate a response.";
     stopTyping();
-    const response = await postReply(env, attribution.channelId, responseText, attribution.messageId, {
+    posting = true;
+    const response = await postReply(env, attribution.channelId, row.response, attribution.messageId, {
       flags: MessageFlags.SUPPRESS_EMBEDS,
       files: picture?.files,
     });
-    if (!response.ok) throw new Error(`discord_channel_post_failed_${response.status}`);
+    await response.body?.cancel();
+    if (!response.ok) {
+      row.error = "DiscordPostRejected";
+      console.warn(`ai_reply_rejected status=${response.status}`);
+    }
   } catch (caught) {
-    status = "error";
-    // Third-party errors can contain credential-bearing URLs or payloads; record only the type.
-    error = caught instanceof Error ? caught.name : "Error";
-    console.error(`ai_job_failed error_type=${error}`);
-  } finally {
+    row.error = errorType(caught);
+    console.error(`ai_job_failed error_type=${row.error}`);
     stopTyping();
+    if (!posting) await notifyFailure(env, attribution);
   }
+  await recordInteraction(env, row);
+}
+
+async function notifyFailure(env: Env, attribution: Attribution) {
   try {
-    await env.DB.prepare(
-      "INSERT INTO rag_ai_interactions (kind, channel_id, message_id, requester_user_id, requester_username, prompt, response_text, model, ai_duration_ms, total_duration_ms, status, error_message, prompt_tokens, completion_tokens, total_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-      .bind(
-        attribution.kind,
-        attribution.channelId,
-        attribution.messageId,
-        attribution.userId,
-        attribution.username,
-        job.prompt,
-        responseText,
-        model,
-        aiDuration,
-        Date.now() - startedAt,
-        status,
-        error,
-        usage.prompt ?? null,
-        usage.completion ?? null,
-        usage.total ?? null,
-      )
-      .run();
+    const response = await postReply(env, attribution.channelId, FAILURE_REPLY, attribution.messageId, { flags: MessageFlags.SUPPRESS_EMBEDS });
+    await response.body?.cancel();
   } catch {
-    console.warn("interaction_record_failed");
+    console.warn("ai_failure_notice_failed");
   }
 }

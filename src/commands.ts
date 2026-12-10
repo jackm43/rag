@@ -6,7 +6,7 @@ import type {
   ApplicationCommandOptionType,
   RESTPutAPIApplicationGuildCommandsJSONBody,
 } from "discord-api-types/v10";
-import { generateImage, pictureCaption, recordPicture, type Attribution } from "./ai.ts";
+import { errorType, generateImage, pictureCaption, recordInteraction, type Attribution, type AiRecord } from "./ai.ts";
 import { guildAllowed, reply, username } from "./discord.ts";
 import { displayName, type Attachment } from "./lib/discord/messages.ts";
 import { loadSettings } from "./settings.ts";
@@ -157,24 +157,23 @@ export const commands: Record<string, Command> = {
     options: [text("prompt", "Image prompt", 2000)],
     slow: true,
     async run({ env, option, reply, attribution }) {
-      const prompt = option("prompt");
-      const source = attribution("bicture");
-      const startedAt = Date.now();
-      let model = "unknown";
-      let error: string | null = null;
+      const row: AiRecord = { source: attribution("bicture"), prompt: option("prompt"), model: "unknown", startedAt: Date.now(), error: null };
       try {
-        const image = await generateImage(env, await loadSettings(env.DB), prompt, source);
-        model = image.model;
-        if (!(await reply(pictureCaption(prompt), { files: [image.file] }))) {
-          error = "DiscordUploadRejected";
+        const settings = await loadSettings(env.DB);
+        row.revision = settings.revision;
+        const image = await generateImage(env, settings, row.prompt, row.source);
+        row.model = image.model;
+        row.aiMs = image.ms;
+        if (!(await reply(pictureCaption(row.prompt), { files: [image.file] }))) {
+          row.error = "DiscordUploadRejected";
           await reply("The image was generated, but Discord rejected the upload. Please try again.");
         }
       } catch (caught) {
-        error = caught instanceof Error ? caught.name : "Error";
-        console.error(`bicture_command_failed error_type=${error}`);
+        row.error = errorType(caught);
+        console.error(`bicture_command_failed error_type=${row.error}`);
         await reply("Could not generate that image. Try a different prompt.");
       } finally {
-        await recordPicture(env, source, prompt, model, startedAt, error);
+        await recordInteraction(env, row);
       }
     },
   },

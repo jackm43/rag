@@ -132,6 +132,11 @@ Change settings by updating the row's `document` (and `revision`) in D1. Chat re
 AI Gateway logs carry five metadata entries: request kind, Discord user, channel and message
 IDs, and the settings revision.
 
+Every chat reply and picture is recorded in `rag_ai_interactions` (prompt, reply, model, settings
+revision, durations, and prompt, completion, reasoning and cached token counts) and logged as one
+`ai_interaction` JSON line in Workers Logs with the same numbers but no message text. The chat
+system prompt gets today's UTC date appended.
+
 ## Discord behavior
 
 - Interaction requests are verified (Ed25519 over timestamp plus raw body, five-minute window)
@@ -149,7 +154,9 @@ IDs, and the settings revision.
   Cloudflare Access also guards `/gateway/*` on `ragbot.jsmunro.me`; call them through
   `cloudflared access login https://ragbot.jsmunro.me` and `cloudflared access curl`.
 - AI replies keep the model's text and formatting, are capped at 1,900 characters, fall back to
-  a fixed message when empty, never ping anyone, and suppress link previews.
+  a fixed message when empty, never ping anyone, and suppress link previews. When the answer
+  fails before the reply is posted, a short failure message is posted instead.
+- Mentions of the bot, its application or one of its roles are stripped from the prompt.
 - Context follows the explicit reply chain in the same channel, up to `historyLimit` messages
   (at most 12); unrelated channel messages are never fetched. Pingless replies to the bot count.
 - REST calls respect Discord's route and global rate limits, retry 429s after Discord's delay,
