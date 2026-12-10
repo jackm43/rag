@@ -1,4 +1,4 @@
-// ragbot-handlers (handlers/cloudflare.config.ts): the gateway object calls this Worker over a
+// ragbot-handlers (`--mode handlers` in cloudflare.config.ts): the gateway object calls this Worker over a
 // service binding for latency-sensitive gateway events. It runs in its own isolate with its own
 // limits, so handlers cannot take the socket down, and the call adds milliseconds where the
 // jobs queue adds seconds.
