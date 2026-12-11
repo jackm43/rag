@@ -21,8 +21,9 @@ CLI, handlers first.
   constants checked with `satisfies`. Prefer inferred types; payloads are trusted after
   authentication, so read fields directly instead of adding shape checks.
 - Verify changes by running them: `pnpm run typecheck`, `op run --env-file=.env -- pnpm run dev`,
-  and `op run --env-file=.env -- pnpm run deploy --dry-run` for packaging or binding changes.
-  Deploy with `op run --env-file=.env -- pnpm run deploy` only when asked. Running dev with real
+  and `pnpm run deploy --dry-run` for packaging or binding changes. Deploy with
+  `pnpm run deploy` only when asked; it keeps the Workers' secrets. `pnpm run secrets:sync`
+  (deploy plus secret upload, under `op run`) is only for new or rotated secrets. Running dev with real
   secrets wakes the gateway object, which connects with the production bot token.
 - Node 22.18+ and pnpm 10. Run commands from the repository root through the package scripts
   (`pnpm run d1 <command>` for `cf d1` against the `DB` database; `cf` for anything else, which
@@ -74,7 +75,7 @@ module graph must stay free of `cloudflare:workers` imports and non-erasable Typ
   resource IDs and migration history.
 - AI settings come from a fresh D1 read per AI request; `config/ai/` only seeds new databases
   and is never bundled. There is no AI budget, rate limit or moderation-ban check.
-- `/undorag` and `/raghammer` require the Mods role `457695154892177418`; `/ragunban` keeps its
+- `/undorag`, `/raghammer` and `/unfurl` require the Mods role `457695154892177418`; `/ragunban` keeps its
   administrator allowlist. `/rag` bans and writes fail closed on D1 errors.
 - Respect Discord retry delays and route/global limits; never retry an ambiguous POST.
 - Stream media with the 25 MiB cap and never send Discord credentials to media hosts.

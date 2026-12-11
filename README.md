@@ -3,13 +3,13 @@
 A Discord bot running as two TypeScript **Cloudflare Workers** from one codebase:
 `ragbot-worker`, with the `DiscordGateway` Durable Object that holds the Discord gateway
 WebSocket, and `ragbot-handlers`, which answers chat and fixes links.
-Commands: `/rag`, `/ragboard`, `/raghammer`, `/ragunban`, `/undorag`, `/bicture`, `/coinflip`.
+Commands: `/rag`, `/ragboard`, `/raghammer`, `/ragunban`, `/undorag`, `/unfurl`, `/bicture`, `/coinflip`.
 Mentions of the bot and replies to it get an AI answer; when someone asks for a picture, the chat
 model calls its `create_picture` tool and the reply carries an image made like `/bicture`'s.
-Twitter/X and Instagram links from user `116163000339136518` (temporarily) get a reply with the link rewritten
+Twitter/X and Instagram links get a reply with the link rewritten
 to an embed-fixing proxy (from unfurlbot).
 
-`/undorag` and `/raghammer` require the Mods role (`457695154892177418`). `/ragunban` is limited
+`/undorag`, `/raghammer` and `/unfurl` require the Mods role (`457695154892177418`). `/ragunban` is limited
 to the administrator user IDs in `src/commands.ts`. `/coinflip` uses a fresh cryptographically
 secure random bit for every flip.
 
@@ -127,7 +127,8 @@ an unresolved `op://` reference there overrides the login. Local D1 data lives i
 | --- | --- |
 | `op run --env-file=.env -- pnpm run dev` | Run the bot locally |
 | `pnpm run typecheck` | Generate binding types and type-check |
-| `op run --env-file=.env -- pnpm run deploy` | Deploy the bot (`--dry-run` validates packaging) |
+| `pnpm run deploy` | Deploy the bot's code; the Workers keep their secrets (`--dry-run` validates packaging) |
+| `pnpm run secrets:sync` | Deploy and upload the secrets from 1Password (runs `op run` itself) |
 | `pnpm run d1:migrate:remote` | Apply D1 migrations to production |
 | `pnpm run settings:init --local` | Create the local AI settings row if none exists |
 | `pnpm run settings:init` | Same, for a new production database |
@@ -142,19 +143,21 @@ Pass script arguments directly after the script name (`pnpm run deploy --dry-run
 
 `ragbot-worker` needs the secrets `DISCORD_PUBLIC_KEY`, `DISCORD_BOT_TOKEN` and
 `GATEWAY_CONTROL_TOKEN`, and `ragbot-handlers` needs `DISCORD_BOT_TOKEN` (declared in `cloudflare.config.ts`, so a deploy fails if one is missing).
-Locally, `cf dev` reads them from the `op run` environment.
+Deployed Workers keep their secrets, so only `pnpm run secrets:sync` needs 1Password: it runs
+the deploy under `op run` with `config/handlers.secrets.env` and `config/worker.secrets.env`,
+which name each Worker's secrets with empty values that the resolved environment overrides.
+Run it for a new Worker or after rotating a secret. Locally, `cf dev` reads them from the `op run` environment.
 
 ## Deploying
 
 ```sh
 pnpm run d1:migrate:remote
-op run --env-file=.env -- pnpm run deploy
+pnpm run deploy
 ```
 
 `pnpm run deploy` (`scripts/deploy.mjs`) deploys `ragbot-handlers` (`cf deploy --mode handlers`)
 and then `ragbot-worker`, which binds to it; arguments such as `--dry-run` go to both. To
-deploy only the handler Worker, run `op run --env-file=.env -- pnpm exec cf deploy --mode
-handlers`. Locally, `pnpm exec cf dev --mode handlers -- --port 8798` runs the handler Worker,
+deploy only the handler Worker, run `pnpm exec cf deploy --mode handlers`. Locally, `pnpm exec cf dev --mode handlers -- --port 8798` runs the handler Worker,
 and `pnpm run dev` in another terminal connects to it.
 
 The `ragbot-jobs` queue must exist before the first deploy that uses it; create it once with
@@ -210,7 +213,7 @@ system prompt gets today's UTC date appended.
   Health returns `state` (`running`, `stopped` or `fatal`), the fatal `reason` and time,
   `connected`, `resumable`, `reconnectPending`, `attempts`, `lastDispatchAt` and
   `lastHeartbeatAckAt`; never tokens or session IDs.
-- `/undorag`, `/raghammer` and `/ragunban` register with `default_member_permissions` set to
+- `/undorag`, `/raghammer`, `/ragunban` and `/unfurl` register with `default_member_permissions` set to
   Moderate Members, which only hides them in Discord; the role and allowlist checks still decide.
   Cloudflare Access also guards `/gateway/*` on `ragbot.jsmunro.me`; call them through
   `cloudflared access login https://ragbot.jsmunro.me` and `cloudflared access curl`.
@@ -231,12 +234,14 @@ system prompt gets today's UTC date appended.
 
 ## Link fixing
 
-For now, messages from `UNFURL_USER_ID` (`src/unfurl.ts`) with links to a host in `replacements` get one reply listing each
+Messages with links to a host in `replacements` get one reply listing each
 link with its hostname swapped to the proxy (`x.com` → `fxtwitter.com`, `instagram.com` →
 `oginstagram.com`) and common
 tracking parameters (`utm_*`, `fbclid`, `igshid`, `si`, …) removed. A `!` before a link
 (`!https://…` or `! https://…`), wrapping it in `<…>`, or putting it inside a `||spoiler||` skips
 it. To add a platform, add a row to `replacements`; any proxy that mirrors the original path works.
+`/unfurl platform:<x|instagram|all> state:<enable|disable>` turns a platform off or back on; the
+disabled ones are rows in D1 `unfurl_disabled_platforms`, read by the handler for each message.
 
 - Link replies keep their embeds, ping no one and are sent with `SUPPRESS_NOTIFICATIONS`, which
   is also how Ragbot recognizes them: replying to one does not start an AI answer, and they are
