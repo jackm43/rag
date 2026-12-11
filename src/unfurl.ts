@@ -1,5 +1,5 @@
 // Link fixing: social links get a reply with the hostname swapped to an embed-fixing proxy.
-// Ported from unfurlbot; path and query are kept, only the host changes.
+// Ported from unfurlbot; the path is kept and tracking parameters are stripped.
 import type { APIMessage, GatewayMessageCreateDispatchData } from "discord-api-types/v10";
 import { deleteMessage, postReply, suppressEmbeds } from "./discord.ts";
 import { MessageFlags } from "./lib/discord/messages.ts";
@@ -12,7 +12,9 @@ const UNFURL_USER_ID = "116163000339136518";
 const replacements = [
   { hosts: ["twitter.com", "x.com"], proxy: "fxtwitter.com" },
   // ddinstagram.com no longer resolves. eeinstagram.com (InstaFix) is also known to work.
-  { hosts: ["instagram.com"], proxy: "oginstagram.com" },
+  // Instagram share links carry a random tracking parameter (`?cnvx=…`, `?hvrq=…`) and post URLs
+  // need no query, so the whole query is dropped.
+  { hosts: ["instagram.com"], proxy: "oginstagram.com", dropQuery: true },
 ];
 
 const URL_PATTERN = /https?:\/\/\S+/gi;
@@ -48,6 +50,7 @@ function fixUrl(raw: string) {
   const rule = replacements.find((candidate) => candidate.hosts.includes(host));
   if (!rule) return null;
   url.hostname = rule.proxy;
+  if ("dropQuery" in rule) url.search = "";
   for (const key of [...url.searchParams.keys()]) {
     if (TRACKING_PARAMS.has(key.toLowerCase())) url.searchParams.delete(key);
   }
