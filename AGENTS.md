@@ -74,7 +74,7 @@ module graph must stay free of `cloudflare:workers` imports and non-erasable Typ
   resource IDs and migration history.
 - AI settings come from a fresh D1 read per AI request; `config/ai/` only seeds new databases
   and is never bundled. There is no AI budget, rate limit or moderation-ban check.
-- `/undorag` and `/raghammer` require the Mods role `457695154892177418`; `/ragunban` keeps its
+- `/undorag`, `/raghammer` and `/unfurl` require the Mods role `457695154892177418`; `/ragunban` keeps its
   administrator allowlist. `/rag` bans and writes fail closed on D1 errors.
 - Respect Discord retry delays and route/global limits; never retry an ambiguous POST.
 - Stream media with the 25 MiB cap and never send Discord credentials to media hosts.

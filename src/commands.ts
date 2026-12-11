@@ -10,6 +10,7 @@ import { errorType, generateImage, pictureCaption, recordInteraction, type Attri
 import { guildAllowed, reply, username } from "./discord.ts";
 import { displayName, type Attachment } from "./lib/discord/messages.ts";
 import { loadSettings } from "./settings.ts";
+import { replacements } from "./unfurl.ts";
 
 const MODS_ROLE_ID = "457695154892177418";
 const ADMIN_IDS = new Set(["107426926909517824", "116163000339136518", "102637456385392640", "114128631474683907"]);
@@ -46,6 +47,14 @@ const text = (name: string, description: string, max_length: number, min_length 
   required: true,
   min_length,
   max_length,
+});
+
+const choice = (name: string, description: string, choices: { name: string; value: string }[]): APIApplicationCommandBasicOption => ({
+  type: OptionType.STRING,
+  name,
+  description,
+  required: true,
+  choices,
 });
 
 const relativeTime = (iso: string) => {
@@ -149,6 +158,40 @@ export const commands: Record<string, Command> = {
         .run();
       const message = meta.changes ? `<@${target}> can use /rag again.` : `<@${target}> does not have an active /rag ban.`;
       return reply(message, { users: [target] });
+    },
+  },
+
+  unfurl: {
+    description: "Turn link fixing on or off for a platform",
+    options: [
+      choice("platform", "Platform to change", [
+        ...replacements.map(({ name, label }) => ({ name: label, value: name })),
+        { name: "All", value: "all" },
+      ]),
+      choice("state", "Fix this platform's links or not", [
+        { name: "enable", value: "enable" },
+        { name: "disable", value: "disable" },
+      ]),
+    ],
+    role: MODS_ROLE_ID,
+    permissions: MODERATOR_PERMISSIONS,
+    async run({ env, invoker, option, reply }) {
+      const platform = option("platform");
+      const targets = replacements.filter((rule) => platform === "all" || rule.name === platform);
+      if (!targets.length) return reply("Unknown platform.");
+      const enable = option("state") === "enable";
+      const now = new Date().toISOString();
+      await env.DB.batch(
+        targets.map((rule) =>
+          enable
+            ? env.DB.prepare("DELETE FROM unfurl_disabled_platforms WHERE platform = ?").bind(rule.name)
+            : env.DB.prepare(
+                "INSERT INTO unfurl_disabled_platforms (platform, disabled_by_user_id, disabled_at) VALUES (?, ?, ?) ON CONFLICT (platform) DO NOTHING",
+              ).bind(rule.name, invoker.id, now),
+        ),
+      );
+      const names = platform === "all" ? "all platforms" : targets[0].label;
+      return reply(`Link fixing ${enable ? "enabled" : "disabled"} for ${names}.`);
     },
   },
 
