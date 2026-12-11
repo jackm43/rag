@@ -1,5 +1,5 @@
 // Link fixing: social links get a reply with the hostname swapped to an embed-fixing proxy.
-// Ported from unfurlbot; the path is kept and tracking parameters are stripped.
+// Ported from unfurlbot; the path is kept and the query dropped.
 import type { APIMessage, GatewayMessageCreateDispatchData } from "discord-api-types/v10";
 import { deleteMessage, postReply, suppressEmbeds } from "./discord.ts";
 import { MessageFlags } from "./lib/discord/messages.ts";
@@ -12,29 +12,12 @@ const UNFURL_USER_ID = "116163000339136518";
 const replacements = [
   { hosts: ["twitter.com", "x.com"], proxy: "fxtwitter.com" },
   // ddinstagram.com no longer resolves. eeinstagram.com (InstaFix) is also known to work.
-  // Instagram share links carry a random tracking parameter (`?cnvx=…`, `?hvrq=…`) and post URLs
-  // need no query, so the whole query is dropped.
-  { hosts: ["instagram.com"], proxy: "oginstagram.com", dropQuery: true },
+  { hosts: ["instagram.com"], proxy: "oginstagram.com" },
 ];
 
 const URL_PATTERN = /https?:\/\/\S+/gi;
 const SPOILER = /\|\|[\s\S]*?\|\|/g;
 const HOST_PREFIX = /^(?:www|m|mobile)\./i;
-// Common share-tracking parameters, stripped from every rewritten link.
-const TRACKING_PARAMS = new Set([
-  "utm_source",
-  "utm_medium",
-  "utm_campaign",
-  "utm_term",
-  "utm_content",
-  "fbclid",
-  "gclid",
-  "igshid",
-  "igsh",
-  "si",
-  "mc_cid",
-  "mc_eid",
-]);
 
 /** Rewrite one URL to its proxy, or null when no rule matches. */
 function fixUrl(raw: string) {
@@ -50,10 +33,9 @@ function fixUrl(raw: string) {
   const rule = replacements.find((candidate) => candidate.hosts.includes(host));
   if (!rule) return null;
   url.hostname = rule.proxy;
-  if ("dropQuery" in rule) url.search = "";
-  for (const key of [...url.searchParams.keys()]) {
-    if (TRACKING_PARAMS.has(key.toLowerCase())) url.searchParams.delete(key);
-  }
+  // Share links carry tracking queries with random names (`?cnvx=…`, `?a=…&s=46`); post URLs
+  // need none, so the whole query goes.
+  url.search = "";
   return url.toString();
 }
 
