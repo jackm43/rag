@@ -21,8 +21,9 @@ CLI, handlers first.
   constants checked with `satisfies`. Prefer inferred types; payloads are trusted after
   authentication, so read fields directly instead of adding shape checks.
 - Verify changes by running them: `pnpm run typecheck`, `op run --env-file=.env -- pnpm run dev`,
-  and `op run --env-file=.env -- pnpm run deploy --dry-run` for packaging or binding changes.
-  Deploy with `op run --env-file=.env -- pnpm run deploy` only when asked. Running dev with real
+  and `pnpm run deploy --dry-run` for packaging or binding changes. Deploy with
+  `pnpm run deploy` only when asked; it keeps the Workers' secrets. `pnpm run secrets:sync`
+  (deploy plus secret upload, under `op run`) is only for new or rotated secrets. Running dev with real
   secrets wakes the gateway object, which connects with the production bot token.
 - Node 22.18+ and pnpm 10. Run commands from the repository root through the package scripts
   (`pnpm run d1 <command>` for `cf d1` against the `DB` database; `cf` for anything else, which

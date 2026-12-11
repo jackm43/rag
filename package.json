@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "cf dev",
     "deploy": "node scripts/deploy.mjs",
+    "secrets:sync": "op run --env-file=.env -- node scripts/deploy.mjs --secrets",
     "typecheck": "cf workers types --quiet && tsc --noEmit",
     "register:commands": "node scripts/register-commands.mjs",
     "settings:init": "node scripts/d1.mjs settings:init",

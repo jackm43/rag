@@ -127,7 +127,8 @@ an unresolved `op://` reference there overrides the login. Local D1 data lives i
 | --- | --- |
 | `op run --env-file=.env -- pnpm run dev` | Run the bot locally |
 | `pnpm run typecheck` | Generate binding types and type-check |
-| `op run --env-file=.env -- pnpm run deploy` | Deploy the bot (`--dry-run` validates packaging) |
+| `pnpm run deploy` | Deploy the bot's code; the Workers keep their secrets (`--dry-run` validates packaging) |
+| `pnpm run secrets:sync` | Deploy and upload the secrets from 1Password (runs `op run` itself) |
 | `pnpm run d1:migrate:remote` | Apply D1 migrations to production |
 | `pnpm run settings:init --local` | Create the local AI settings row if none exists |
 | `pnpm run settings:init` | Same, for a new production database |
@@ -142,19 +143,21 @@ Pass script arguments directly after the script name (`pnpm run deploy --dry-run
 
 `ragbot-worker` needs the secrets `DISCORD_PUBLIC_KEY`, `DISCORD_BOT_TOKEN` and
 `GATEWAY_CONTROL_TOKEN`, and `ragbot-handlers` needs `DISCORD_BOT_TOKEN` (declared in `cloudflare.config.ts`, so a deploy fails if one is missing).
-Locally, `cf dev` reads them from the `op run` environment.
+Deployed Workers keep their secrets, so only `pnpm run secrets:sync` needs 1Password: it runs
+the deploy under `op run` with `config/handlers.secrets.env` and `config/worker.secrets.env`,
+which name each Worker's secrets with empty values that the resolved environment overrides.
+Run it for a new Worker or after rotating a secret. Locally, `cf dev` reads them from the `op run` environment.
 
 ## Deploying
 
 ```sh
 pnpm run d1:migrate:remote
-op run --env-file=.env -- pnpm run deploy
+pnpm run deploy
 ```
 
 `pnpm run deploy` (`scripts/deploy.mjs`) deploys `ragbot-handlers` (`cf deploy --mode handlers`)
 and then `ragbot-worker`, which binds to it; arguments such as `--dry-run` go to both. To
-deploy only the handler Worker, run `op run --env-file=.env -- pnpm exec cf deploy --mode
-handlers`. Locally, `pnpm exec cf dev --mode handlers -- --port 8798` runs the handler Worker,
+deploy only the handler Worker, run `pnpm exec cf deploy --mode handlers`. Locally, `pnpm exec cf dev --mode handlers -- --port 8798` runs the handler Worker,
 and `pnpm run dev` in another terminal connects to it.
 
 The `ragbot-jobs` queue must exist before the first deploy that uses it; create it once with
